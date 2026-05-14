@@ -1,0 +1,67 @@
+# mitmproxy 抓包（大文件，可能含敏感 cookies/tokens）
+/flows
+flows.gz
+flows_*/
+*.har
+*_har
+
+# PayPal Camoufox 持久化 profile（含 session cookies）
+CTF-pay/paypal_cf_persist/
+CTF-pay/paypal_cf_persist.bak-*/
+CTF-pay/paypal_cf_persist.bak_*/
+
+# WhatsApp/Web relay 持久化 session（含本机登录态 / 浏览器缓存）
+CTF-pay/whatsapp_relay/
+webui/whatsapp_relay/node_modules/
+webui/whatsapp_relay/.wwebjs_cache/
+webui/whatsapp_relay/.wwebjs_auth/
+webui/whatsapp_relay/.wa-session/
+webui/whatsapp_relay/baileys-gopay/
+
+# 运行时产物（账号凭证 / 支付结果 / 日志 / 域池状态 / CF API token）
+output/
+
+# 用户实际配置（保留 *.example.json，忽略实际填写过的）
+CTF-pay/config.paypal.json
+CTF-pay/config.paypal-*.json
+CTF-reg/config.paypal-proxy.json
+CTF-reg/config.paypal-proxy-*.json
+CTF-reg/config.noproxy.json
+
+# pipeline 注册临时 config（运行时产物）
+CTF-pay/pipeline_pay_*.json
+CTF-reg/pipeline_cardw_*.json
+
+# Python
+.venv/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.pyo
+
+# 备份（含 webui config_writer 写的 *.bak.<unix_ts>，里面是旧的真实凭据）
+*.bak_*
+*.bak-*
+*.bak.*
+
+# IDE / 工具
+.vscode/
+.idea/
+.claude/
+.codex/
+.serena/
+.superpowers/
+docs/superpowers/
+
+# Agent/Codex collaboration-only instructions; keep out of public releases.
+AGENTS.md
+CLAUDE.md
+
+# 操作系统
+.DS_Store
+Thumbs.db
+
+# 测试期临时数据
+test_*.py
+!test_rt.py.example
+!webui/tests/test_*.py

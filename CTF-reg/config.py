@@ -1,0 +1,244 @@
+"""
+自动化绑卡支付 - 配置文件
+"""
+import os
+import json
+from dataclasses import dataclass, field
+from typing import Optional
+
+
+@dataclass
+class MailConfig:
+    """邮箱服务配置（CF Email Worker → KV 路径）。
+
+    OTP 走 Cloudflare Email Routing → otp-relay Worker → KV。原 IMAP/SMTP
+    字段（imap_server/imap_port/smtp_*/email/auth_code）已彻底废弃；旧
+    config 文件里残留这些字段会被 Config.from_file 静默忽略。
+
+    KV 凭证（api_token / account_id / kv_namespace_id）放 SQLite runtime_meta[secrets]
+    的 cloudflare 段或环境变量，不在 MailConfig 里。
+    """
+    catch_all_domain: str = ""
+    # 域名池：pipeline 运行时从中挑一个作为 catch_all_domain（轮换 + 根据 invite 探测结果烧掉）
+    catch_all_domains: list = field(default_factory=list)
+    # Cloudflare 按需开通子域（被 pipeline 读取使用，CTF-reg 自身不处理）
+    auto_provision: dict = field(default_factory=dict)
+
+
+@dataclass
+class CardInfo:
+    """信用卡信息"""
+    number: str = ""
+    cvc: str = ""
+    exp_month: str = ""
+    exp_year: str = ""
+
+
+@dataclass
+class BillingInfo:
+    """账单信息"""
+    name: str = "John Smith"
+    email: str = ""
+    country: str = "US"
+    currency: str = "USD"
+    address_line1: str = "123 Main St"
+    address_line2: str = ""
+    address_city: str = "San Francisco"
+    address_state: str = "CA"
+    postal_code: str = "94105"
+
+
+@dataclass
+class TeamPlanConfig:
+    """团队/Plus 计划配置"""
+    plan_name: str = "chatgptteamplan"
+    workspace_name: str = "MyWorkspace"
+    price_interval: str = "month"
+    seat_quantity: int = 5
+    promo_campaign_id: str = "team-1-month-free"
+    is_coupon_from_query_param: bool = False
+    checkout_ui_mode: str = "custom"
+    output_url_mode: str = ""
+    # 以下字段由 webui wizard 写入，CTF-reg 不直接消费但需要兼容加载
+    plan_type: str = "team"           # team | plus
+    entry_point: str = ""             # team_workspace_purchase_modal | all_plans_pricing_modal
+    billing_country: str = ""
+    billing_currency: str = ""
+
+
+@dataclass
+class CaptchaConfig:
+    """验证码打码服务配置"""
+    api_url: str = ""  # 兼容 createTask/getTaskResult 协议的打码平台 API base URL
+    client_key: str = ""
+
+
+@dataclass
+class SignupConfig:
+    """注册方式配置。默认保持邮箱注册，手机号分支显式启用才会生效。"""
+    method: str = "email"  # email | phone
+    bind_email_after_phone: bool = True
+    registration_password: str = "zdl6630441.."
+
+
+@dataclass
+class PhoneSmsConfig:
+    """手机号注册接码配置；当前只实现 HeroSMS。"""
+    provider: str = "herosms"
+    api_key: str = ""
+    base_url: str = "https://hero-sms.com/stubs/handler_api.php"
+    service_code: str = "dr"
+    service_label: str = "OpenAI"
+    country_id: int = 16
+    country_label: str = "United Kingdom"
+    country_fallback: list = field(default_factory=list)
+    max_price: float | None = None
+    preferred_price: float | None = None
+    reuse_enabled: bool = False
+    resend_attempts: int = 4
+    replacement_limit: int = 3
+    code_wait_seconds: int = 60
+    code_timeout_windows: int = 2
+    code_poll_interval_seconds: int = 5
+    code_poll_rounds: int = 4
+    activation_retry_rounds: int = 3
+    activation_retry_delay_ms: int = 2000
+    manual_phone_number: str = ""
+
+
+@dataclass
+class Config:
+    """总配置"""
+    mail: MailConfig = field(default_factory=MailConfig)
+    card: CardInfo = field(default_factory=CardInfo)
+    billing: BillingInfo = field(default_factory=BillingInfo)
+    team_plan: TeamPlanConfig = field(default_factory=TeamPlanConfig)
+    captcha: CaptchaConfig = field(default_factory=CaptchaConfig)
+    signup: SignupConfig = field(default_factory=SignupConfig)
+    phone_sms: PhoneSmsConfig = field(default_factory=PhoneSmsConfig)
+    proxy: Optional[str] = None
+    # 已有凭证（可选，跳过注册直接支付时使用）
+    session_token: Optional[str] = None
+    access_token: Optional[str] = None
+    device_id: Optional[str] = None
+    # Stripe
+    stripe_build_hash: str = "f197c9c0f0"
+
+    @classmethod
+    def from_file(cls, path: str) -> "Config":
+        """从 JSON 文件加载配置"""
+        import dataclasses
+
+        def filtered_kwargs(dataclass_type, raw: dict | None) -> dict:
+            # WebUI 与 CTF-pay 会逐步增加配置字段；CTF-reg 只消费其中一部分。
+            # 加载时过滤未知 key，避免因为“注册阶段不用的支付字段”中断注册流程。
+            valid_keys = {f.name for f in dataclasses.fields(dataclass_type)}
+            return {k: v for k, v in (raw or {}).items() if k in valid_keys}
+
+        def env_text(name: str) -> str:
+            return str(os.getenv(name) or "").strip()
+
+        def env_bool(name: str, current: bool) -> bool:
+            raw = env_text(name)
+            if not raw:
+                return bool(current)
+            return raw.lower() in ("1", "true", "yes", "on", "phone")
+
+        def env_int(name: str, current: int) -> int:
+            raw = env_text(name)
+            if not raw:
+                return current
+            try:
+                return int(float(raw))
+            except Exception:
+                return current
+
+        def env_float(name: str, current):
+            raw = env_text(name)
+            if not raw:
+                return current
+            try:
+                return float(raw)
+            except Exception:
+                return current
+
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        cfg = cls()
+        if "mail" in data:
+            # 过滤已废弃的 IMAP/SMTP 字段（imap_server, imap_port, smtp_*,
+            # email, auth_code），让旧 config 仍然能跑而不抛 unexpected
+            # keyword 错。新代码请只配 catch_all_domain(s) + auto_provision。
+            cfg.mail = MailConfig(**filtered_kwargs(MailConfig, data["mail"]))
+        if "card" in data:
+            cfg.card = CardInfo(**filtered_kwargs(CardInfo, data["card"]))
+        if "billing" in data:
+            cfg.billing = BillingInfo(**filtered_kwargs(BillingInfo, data["billing"]))
+        if "team_plan" in data:
+            cfg.team_plan = TeamPlanConfig(**filtered_kwargs(TeamPlanConfig, data["team_plan"]))
+        if "captcha" in data:
+            cfg.captcha = CaptchaConfig(**filtered_kwargs(CaptchaConfig, data["captcha"]))
+        if "signup" in data:
+            cfg.signup = SignupConfig(**filtered_kwargs(SignupConfig, data["signup"]))
+        if "phone_sms" in data:
+            cfg.phone_sms = PhoneSmsConfig(**filtered_kwargs(PhoneSmsConfig, data["phone_sms"]))
+        cfg.proxy = data.get("proxy")
+        cfg.session_token = data.get("session_token")
+        cfg.access_token = data.get("access_token")
+        cfg.device_id = data.get("device_id")
+        cfg.stripe_build_hash = data.get("stripe_build_hash", cfg.stripe_build_hash)
+        signup_method = env_text("WEBUI_SIGNUP_METHOD")
+        if signup_method:
+            cfg.signup.method = "phone" if signup_method.lower() == "phone" else "email"
+        cfg.signup.bind_email_after_phone = env_bool(
+            "WEBUI_BIND_EMAIL_AFTER_PHONE",
+            cfg.signup.bind_email_after_phone,
+        )
+        if env_text("HERO_SMS_API_KEY"):
+            cfg.phone_sms.api_key = env_text("HERO_SMS_API_KEY")
+        if env_text("HERO_SMS_BASE_URL"):
+            cfg.phone_sms.base_url = env_text("HERO_SMS_BASE_URL")
+        if env_text("HERO_SMS_COUNTRY_LABEL"):
+            cfg.phone_sms.country_label = env_text("HERO_SMS_COUNTRY_LABEL")
+        if env_text("HERO_SMS_SERVICE_CODE"):
+            cfg.phone_sms.service_code = env_text("HERO_SMS_SERVICE_CODE")
+        if env_text("HERO_SMS_SERVICE_LABEL"):
+            cfg.phone_sms.service_label = env_text("HERO_SMS_SERVICE_LABEL")
+        if env_text("HERO_SMS_MANUAL_PHONE_NUMBER"):
+            cfg.phone_sms.manual_phone_number = env_text("HERO_SMS_MANUAL_PHONE_NUMBER")
+        registration_password = (
+            env_text("WEBUI_REGISTRATION_PASSWORD")
+            or env_text("OPENAI_REGISTRATION_PASSWORD")
+            or env_text("REGISTRATION_PASSWORD")
+        )
+        if registration_password:
+            cfg.signup.registration_password = registration_password
+        cfg.phone_sms.country_id = env_int("HERO_SMS_COUNTRY_ID", cfg.phone_sms.country_id)
+        cfg.phone_sms.max_price = env_float("HERO_SMS_MAX_PRICE", cfg.phone_sms.max_price)
+        cfg.phone_sms.preferred_price = env_float("HERO_SMS_PREFERRED_PRICE", cfg.phone_sms.preferred_price)
+        cfg.phone_sms.resend_attempts = env_int("HERO_SMS_RESEND_ATTEMPTS", cfg.phone_sms.resend_attempts)
+        cfg.phone_sms.replacement_limit = env_int("HERO_SMS_REPLACEMENT_LIMIT", cfg.phone_sms.replacement_limit)
+        cfg.phone_sms.code_wait_seconds = env_int("HERO_SMS_CODE_WAIT_SECONDS", cfg.phone_sms.code_wait_seconds)
+        cfg.phone_sms.code_timeout_windows = env_int("HERO_SMS_CODE_TIMEOUT_WINDOWS", cfg.phone_sms.code_timeout_windows)
+        cfg.phone_sms.code_poll_interval_seconds = env_int(
+            "HERO_SMS_CODE_POLL_INTERVAL_SECONDS",
+            cfg.phone_sms.code_poll_interval_seconds,
+        )
+        cfg.phone_sms.code_poll_rounds = env_int("HERO_SMS_CODE_POLL_ROUNDS", cfg.phone_sms.code_poll_rounds)
+        return cfg
+
+    def to_dict(self) -> dict:
+        return {
+            "mail": self.mail.__dict__,
+            "card": self.card.__dict__,
+            "billing": self.billing.__dict__,
+            "team_plan": self.team_plan.__dict__,
+            "captcha": self.captcha.__dict__,
+            "signup": self.signup.__dict__,
+            "phone_sms": self.phone_sms.__dict__,
+            "proxy": self.proxy,
+            "session_token": self.session_token,
+            "access_token": self.access_token,
+            "device_id": self.device_id,
+            "stripe_build_hash": self.stripe_build_hash,
+        }

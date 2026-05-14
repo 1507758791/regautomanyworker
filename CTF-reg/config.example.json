@@ -1,0 +1,66 @@
+{
+  "mail": {
+    "_comment": "OTP 走 Cloudflare Email Worker → KV（见 scripts/setup_cf_email_worker.py）；CF 凭证存 SQLite runtime_meta[secrets]，不在这里",
+    "catch_all_domain": "example.com",
+    "catch_all_domains": ["example.com"]
+  },
+  "signup": {
+    "_comment": "默认 email，不影响原邮箱注册；改为 phone 时仅走 browser_register.py 的 Camoufox 手机号注册分支",
+    "method": "email",
+    "bind_email_after_phone": true
+  },
+  "phone_sms": {
+    "_comment": "手机号注册接码配置；当前 Python Camoufox 分支只支持 HeroSMS",
+    "provider": "herosms",
+    "api_key": "",
+    "base_url": "https://hero-sms.com/stubs/handler_api.php",
+    "service_code": "dr",
+    "service_label": "OpenAI",
+    "country_id": 16,
+    "country_label": "United Kingdom",
+    "country_fallback": [],
+    "max_price": null,
+    "preferred_price": null,
+    "resend_attempts": 4,
+    "replacement_limit": 3,
+    "code_wait_seconds": 60,
+    "code_timeout_windows": 2,
+    "code_poll_interval_seconds": 5,
+    "code_poll_rounds": 4,
+    "manual_phone_number": ""
+  },
+  "card": {
+    "number": "",
+    "cvc": "",
+    "exp_month": "",
+    "exp_year": ""
+  },
+  "billing": {
+    "name": "John Smith",
+    "email": "",
+    "country": "US",
+    "currency": "USD",
+    "address_line1": "123 Main St",
+    "address_line2": "",
+    "address_city": "San Francisco",
+    "address_state": "CA",
+    "postal_code": "94105"
+  },
+  "team_plan": {
+    "plan_name": "chatgptteamplan",
+    "workspace_name": "MyWorkspace",
+    "price_interval": "month",
+    "seat_quantity": 5,
+    "promo_campaign_id": "team-1-month-free"
+  },
+  "captcha": {
+    "api_url": "https://YOUR_CAPTCHA_PROVIDER",
+    "client_key": ""
+  },
+  "proxy": null,
+  "session_token": null,
+  "access_token": null,
+  "device_id": null,
+  "stripe_build_hash": "f197c9c0f0",
+  "code_system_enabled": false
+}
