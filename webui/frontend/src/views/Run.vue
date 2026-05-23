@@ -64,6 +64,60 @@
             </p>
           </div>
 
+          <div v-if="!isFreeMode && form.paypal && !form.gopay" class="external-rt-box paypal-checkout-box">
+            <div class="external-rt-head">
+              <span>PayPal Checkout 接码池</span>
+              <span class="external-rt-meta">手机号----接码地址</span>
+            </div>
+            <textarea
+              v-model="form.paypal_checkout_sms_text"
+              class="external-rt-textarea paypal-checkout-textarea"
+              :disabled="status.running"
+              spellcheck="false"
+              placeholder="+19432874284----https://sms.qiqicdn1.cf/api/get_sms?key=..."
+            ></textarea>
+            <div class="paypal-checkout-card-head">
+              <div class="external-rt-head">
+                <span>PayPal Checkout 卡池</span>
+                <span class="external-rt-meta">循环取用</span>
+              </div>
+              <label class="paypal-card-use-limit">
+                <span>每卡使用次数</span>
+                <input
+                  v-model.number="form.paypal_checkout_card_use_limit"
+                  type="number"
+                  min="1"
+                  :disabled="status.running"
+                />
+              </label>
+            </div>
+            <textarea
+              v-model="form.paypal_checkout_card_pool_text"
+              class="external-rt-textarea paypal-checkout-card-textarea"
+              :disabled="status.running"
+              spellcheck="false"
+              :placeholder="paypalCheckoutCardPoolPlaceholder"
+            ></textarea>
+          </div>
+
+          <div class="external-rt-box">
+            <div class="external-rt-head">
+              <span>外部已注册邮箱</span>
+              <span class="external-rt-meta">{{ externalRtSummary }}</span>
+            </div>
+            <textarea
+              ref="externalRtTextareaEl"
+              v-model="form.external_rt_emails"
+              class="external-rt-textarea"
+              :disabled="status.running"
+              spellcheck="false"
+              placeholder="account1@icloud.com&#10;account2@icloud.com"
+            ></textarea>
+            <p v-if="externalRtFirstInvalid" class="ctl-hint external-rt-error">
+              第 {{ externalRtFirstInvalid.line }} 行邮箱格式错误：{{ externalRtFirstInvalid.text }}
+            </p>
+          </div>
+
           <div v-if="!form.pay_only" class="ctl-row reg-mode">
             <span class="reg-mode-label">注册路径 ·</span>
             <label class="reg-mode-opt" :class="{ active: form.register_mode === 'browser' }">
@@ -72,10 +126,9 @@
             </label>
             <label
               class="reg-mode-opt"
-              :class="{ active: form.register_mode === 'protocol', disabled: form.signup_method === 'phone' }"
-              title="手机号注册只支持浏览器 (Camoufox)"
+              :class="{ active: form.register_mode === 'protocol' }"
             >
-              <input type="radio" value="protocol" v-model="form.register_mode" :disabled="form.signup_method === 'phone'" />
+              <input type="radio" value="protocol" v-model="form.register_mode" />
               纯协议 (auth_flow)
             </label>
           </div>
@@ -96,10 +149,36 @@
             </label>
           </div>
           <TermField v-if="!form.pay_only" v-model="form.registration_password" label="注册密码" type="password" />
+          <div v-if="!form.pay_only && form.signup_method === 'email' && form.register_mode === 'protocol'" class="phone-sms-box">
+            <div class="phone-sms-head">
+              <span>协议接码设置</span>
+              <span class="phone-sms-meta">usms8 / add-phone</span>
+            </div>
+            <div class="phone-field-grid">
+              <TermField v-model="form.usms8_num" label="num" type="number" />
+              <TermField v-model="form.usms8_expiry" label="expiry" type="number" />
+              <TermField v-model="form.usms8_prefix" label="prefix" placeholder="1581,1821 或 *" />
+            </div>
+            <p class="ctl-hint phone-hint">
+              邮箱纯协议最后命中手机验证时使用；num 建议 ≥2，多个 prefix 用英文逗号分隔；填 * 表示随机前缀。
+            </p>
+            <div class="manual-phone-otp-box">
+              <div class="manual-phone-otp-head">
+                <span>手动接码池</span>
+                <span class="phone-sms-meta">+1 / 每号 3 次</span>
+              </div>
+              <textarea
+                v-model="form.manual_phone_otp_text"
+                class="external-rt-textarea manual-phone-otp-textarea"
+                spellcheck="false"
+                placeholder="3522567485|http://smsktu888.top/api/sms/recordText?key=..."
+              ></textarea>
+            </div>
+          </div>
           <div v-if="!form.pay_only && form.signup_method === 'phone'" class="phone-sms-box">
             <div class="phone-sms-head">
               <span>接码设置</span>
-              <span class="phone-sms-meta">HeroSMS / Camoufox / Hotmail 账号池复用</span>
+              <span class="phone-sms-meta">HeroSMS / browser 或 protocol / 邮箱 OTP 复用</span>
             </div>
             <div class="phone-info-grid">
               <div class="phone-info-row">
@@ -147,12 +226,12 @@
               </label>
             </div>
             <p class="ctl-hint phone-hint">
-              该分支只在 Camoufox 注册路径生效；邮箱验证码继续复用配置项 04 的 iCloud / Hotmail/Outlook / CF KV 来源。
+              该分支支持浏览器与纯协议注册路径；邮箱验证码继续复用配置项 04 的 iCloud / Hotmail/Outlook / CF KV 来源。
               <code>注册手机号</code> 是运行态显示位，当前 Python 分支每轮从 HeroSMS 自动取号。
             </p>
           </div>
           <p v-if="isFreeMode" class="ctl-hint">
-            <code>{{ form.mode }}</code> 不走支付步骤；手机号注册会走 HeroSMS + Camoufox，邮箱 OTP 走当前 iCloud / Hotmail/Outlook / CF KV 配置，OAuth 拿 rt 后推 CPA 用 <code>cpa.free_plan_tag</code>。
+            <code>{{ form.mode }}</code> 不走支付步骤；手机号注册会走 HeroSMS + 当前注册路径，邮箱 OTP 走当前 iCloud / Hotmail/Outlook / CF KV 配置，OAuth 拿 rt 后推 CPA 用 <code>cpa.free_plan_tag</code>。
           </p>
         </div>
 
@@ -357,7 +436,7 @@
             <strong>{{ inventory.counts.pay_only_eligible }}</strong>
           </div>
           <div class="inventory-stat">
-            <span class="inventory-stat-label">已消耗</span>
+            <span class="inventory-stat-label">已支付</span>
             <strong>{{ inventory.counts.pay_only_consumed }}</strong>
           </div>
           <div class="inventory-stat">
@@ -400,7 +479,7 @@
           <select v-model="invFilters.pay" class="inv-filter-sel">
             <option value="">所有支付</option>
             <option value="reusable">可复用</option>
-            <option value="consumed">已消耗</option>
+            <option value="consumed">已支付</option>
             <option value="no_auth">缺 auth</option>
           </select>
           <select v-model="invFilters.rt" class="inv-filter-sel">
@@ -431,8 +510,14 @@
             <TermBtn variant="ghost" :loading="inventoryBusy" :disabled="unknownOrUncheckedIds.length === 0" @click="verifyAllUnknown">验证全部未检 ({{ unknownOrUncheckedIds.length }})</TermBtn>
             <TermBtn variant="ghost" :loading="inventoryBusy" :disabled="selectedIds.size === 0" @click="pushSelectedToCpa">推送选中→CPA</TermBtn>
             <TermBtn variant="ghost" :loading="inventoryBusy" :disabled="unpushedIds.length === 0" @click="pushAllUnpushed">推送全部未推送 ({{ unpushedIds.length }})</TermBtn>
+            <TermBtn variant="ghost" :loading="inventoryBusy" :disabled="exportableCredentialCount === 0" @click="exportInventory('cpa')">导出 CPA 文件</TermBtn>
+            <TermBtn variant="ghost" :loading="inventoryBusy" :disabled="exportableCredentialCount === 0" @click="exportInventory('sub2api')">导出 sub2api 文件</TermBtn>
+            <TermBtn variant="ghost" :loading="inventoryBusy" :disabled="exportableCredentialCount === 0" @click="exportInventory('credentials')">导出凭据文件</TermBtn>
             <TermBtn variant="ghost" :loading="inventoryBusy" :disabled="selectedIds.size === 0 || status.running" @click="payOnlySelected">选中跑 pay-only</TermBtn>
             <TermBtn variant="ghost" :loading="inventoryBusy" :disabled="selectedIds.size === 0 || status.running" @click="rtOnlySelected">选中补 RT</TermBtn>
+            <TermBtn variant="ghost" :loading="inventoryBusy" :disabled="selectedIds.size === 0 || status.running" @click="rtEmailOnlySelected">无手机号选中补 RT</TermBtn>
+            <TermBtn variant="ghost" :loading="inventoryBusy" :disabled="selectedIds.size === 0 || status.running" @click="accessTokenOnlySelected">选中补 accessToken</TermBtn>
+            <TermBtn variant="ghost" :loading="externalRtBusy" :disabled="!externalRtCanStart || status.running" @click="externalRtOnly">外部已注册邮箱补 RT</TermBtn>
             <TermBtn variant="ghost" :loading="inventoryBusy" :disabled="selectedIds.size === 0" @click="deleteSelected">删除选中</TermBtn>
             <TermBtn variant="ghost" :loading="inventoryBusy" :disabled="invalidIds.length === 0" @click="deleteAllInvalid">删除所有失效 ({{ invalidIds.length }})</TermBtn>
           </div>
@@ -446,12 +531,21 @@
                 <span class="inventory-identity-main">{{ inventoryPrimaryIdentity(acc) }}</span>
                 <span v-if="inventorySecondaryIdentity(acc)" class="inventory-identity-sub">{{ inventorySecondaryIdentity(acc) }}</span>
               </span>
-              <span class="badge" :class="planBadgeClass(acc.plan_tag)">{{ planLabel(acc.plan_tag) }}</span>
+              <button
+                v-if="acc.plan_tag === 'free'"
+                type="button"
+                class="badge inventory-plan-action"
+                :class="planBadgeClass(acc.plan_tag)"
+                :disabled="inventoryBusy"
+                title="手动标记为 PLUS"
+                @click.stop="confirmMarkPlus(acc)"
+              >{{ planLabel(acc.plan_tag) }}</button>
+              <span v-else class="badge" :class="planBadgeClass(acc.plan_tag)">{{ planLabel(acc.plan_tag) }}</span>
               <span class="badge" :class="checkBadgeClass(acc.last_check_status)" :title="acc.last_check_message">
                 <template v-if="checkingIds.has(acc.id)">⟳ 检查中</template>
                 <template v-else>{{ checkLabel(acc.last_check_status) }}</template>
               </span>
-              <span class="badge" :class="payBadgeClass(acc.pay_state)">{{ payStateLabel(acc) }}</span>
+              <span class="badge" :class="payBadgeClass(acc)">{{ payStateLabel(acc) }}</span>
               <span class="badge" :class="rtBadgeClass(acc.rt_state)">{{ rtStateLabel(acc) }}</span>
               <span class="badge" :class="cpaBadgeClass(acc)" :title="acc.cpa_status">{{ cpaLabel(acc) }}</span>
               <button v-if="!acc.cpa_pushed" class="inventory-row-action" :disabled="inventoryBusy" @click="pushOneToCpa(acc.id)">推送→CPA</button>
@@ -579,7 +673,25 @@ import { useRouter, RouterLink } from "vue-router";
 import { useMessage, useDialog } from "naive-ui";
 import { h } from "vue";
 import { api } from "../api/client";
-import { buildRunStartPayload, createDefaultRunForm } from "./runFormPayload";
+import {
+  assertSelectedAccessTokenOnlyPreview,
+  buildExternalRtOnlyPayload,
+  buildRunStartPayload,
+  buildSelectedAccessTokenOnlyPayload,
+  buildSelectedPayOnlyPayload,
+  buildSelectedNoPhoneRtOnlyPayload,
+  buildSelectedRtOnlyPayload,
+  createDefaultRunForm,
+  parseExternalRtEmails,
+} from "./runFormPayload";
+import {
+  filenameFromContentDisposition,
+  inventoryExportEndpoint,
+  inventoryExportFallbackFilename,
+  inventoryExportLabel,
+  type InventoryExportKind,
+} from "./inventoryExport";
+import { formatWebuiDateTime, formatWebuiTimeFromEpochSeconds } from "./timeFormat";
 import TermField from "../components/term/TermField.vue";
 import TermBtn from "../components/term/TermBtn.vue";
 import TermToggle from "../components/term/TermToggle.vue";
@@ -587,6 +699,16 @@ import TermToggle from "../components/term/TermToggle.vue";
 const router = useRouter();
 const message = useMessage();
 const dialog = useDialog();
+
+const paypalCheckoutCardPoolPlaceholder = JSON.stringify([{
+  IssuingNetwork: "VISA",
+  CardNumber: "4111111111111111",
+  Name: "Test User",
+  Address: "123 Test Street",
+  Country: "UNITED STATES",
+  CVV: "123",
+  Expiry: "01/2030",
+}], null, 2);
 
 const modes = [
   { value: "single", label: "single — 1×" },
@@ -725,15 +847,21 @@ const form = ref(createDefaultRunForm({
   phone_code_poll_rounds: savedNumber("webui.phone_code_poll_rounds", 4),
   phone_resend_attempts: savedNumber("webui.phone_resend_attempts", 4),
   phone_replacement_limit: savedNumber("webui.phone_replacement_limit", 3),
+  manual_phone_otp_text: savedText("webui.manual_phone_otp_text", ""),
+  usms8_num: savedNumber("webui.usms8_num", 2),
+  usms8_expiry: savedNumber("webui.usms8_expiry", 1),
+  usms8_prefix: savedText("webui.usms8_prefix", "1581"),
   manual_login_email: savedText("webui.manual_login_email", ""),
+  external_rt_emails: savedText("webui.external_rt_emails", ""),
+  paypal_checkout_sms_text: savedText("webui.paypal_checkout_sms_text", ""),
+  paypal_checkout_card_pool_text: savedText("webui.paypal_checkout_card_pool_text", ""),
+  paypal_checkout_card_use_limit: savedNumber("webui.paypal_checkout_card_use_limit", 1),
 }));
-if (form.value.signup_method === "phone") form.value.register_mode = "browser";
 
 watch(() => form.value.register_mode, (v) => {
   try { localStorage.setItem("webui.register_mode", v); } catch {}
 });
 watch(() => form.value.signup_method, (v) => {
-  if (v === "phone") form.value.register_mode = "browser";
   try { localStorage.setItem("webui.signup_method", v); } catch {}
 });
 watch(() => form.value.registration_password, (v) => {
@@ -772,8 +900,32 @@ watch(() => form.value.phone_resend_attempts, (v) => {
 watch(() => form.value.phone_replacement_limit, (v) => {
   try { localStorage.setItem("webui.phone_replacement_limit", String(v || 3)); } catch {}
 });
+watch(() => form.value.manual_phone_otp_text, (v) => {
+  try { localStorage.setItem("webui.manual_phone_otp_text", v || ""); } catch {}
+});
+watch(() => form.value.usms8_num, (v) => {
+  try { localStorage.setItem("webui.usms8_num", String(v || 2)); } catch {}
+});
+watch(() => form.value.usms8_expiry, (v) => {
+  try { localStorage.setItem("webui.usms8_expiry", String(v || 1)); } catch {}
+});
+watch(() => form.value.usms8_prefix, (v) => {
+  try { localStorage.setItem("webui.usms8_prefix", v || "1581"); } catch {}
+});
 watch(() => form.value.manual_login_email, (v) => {
   try { localStorage.setItem("webui.manual_login_email", v || ""); } catch {}
+});
+watch(() => form.value.external_rt_emails, (v) => {
+  try { localStorage.setItem("webui.external_rt_emails", v || ""); } catch {}
+});
+watch(() => form.value.paypal_checkout_sms_text, (v) => {
+  try { localStorage.setItem("webui.paypal_checkout_sms_text", v || ""); } catch {}
+});
+watch(() => form.value.paypal_checkout_card_pool_text, (v) => {
+  try { localStorage.setItem("webui.paypal_checkout_card_pool_text", v || ""); } catch {}
+});
+watch(() => form.value.paypal_checkout_card_use_limit, (v) => {
+  try { localStorage.setItem("webui.paypal_checkout_card_use_limit", String(v || 1)); } catch {}
 });
 
 const otpDialog = ref({
@@ -971,6 +1123,10 @@ async function startAutoLoop() {
       phone_resend_attempts: payload.phone_resend_attempts,
       phone_replacement_limit: payload.phone_replacement_limit,
       phone_manual_number: payload.phone_manual_number,
+      manual_phone_otp_text: payload.manual_phone_otp_text,
+      usms8_num: payload.usms8_num,
+      usms8_expiry: payload.usms8_expiry,
+      usms8_prefix: payload.usms8_prefix,
     });
     message.success("Auto Loop 已启动");
     await refreshAutoLoop();
@@ -1078,7 +1234,6 @@ function applyPhoneSignupAnswer(answer: any) {
   if (!answer || typeof answer !== "object") return;
   if (String(answer.signup_method || "").trim().toLowerCase() !== "phone") return;
   form.value.signup_method = "phone";
-  form.value.register_mode = "browser";
   form.value.hero_sms_api_key = answer.hero_sms_api_key || form.value.hero_sms_api_key || "";
   form.value.hero_sms_country_id = answer.hero_sms_country_id || 16;
   form.value.hero_sms_country_label = answer.hero_sms_country_label || "United Kingdom";
@@ -1133,6 +1288,8 @@ const inventory = ref<InventoryResponse>({
 const selectedIds = ref<Set<number>>(new Set());
 const checkingIds = ref<Set<number>>(new Set());
 const inventoryBusy = ref(false);
+const externalRtBusy = ref(false);
+const externalRtTextareaEl = ref<HTMLTextAreaElement | null>(null);
 const autoScroll = ref(true);
 const inventoryLoading = ref(false);
 const inventoryError = ref("");
@@ -1164,6 +1321,18 @@ const inventoryUpdatedText = computed(() =>
   inventory.value.generated_at ? formatInventoryTs(inventory.value.generated_at) : "未刷新"
 );
 
+const externalRtParsed = computed(() => parseExternalRtEmails(form.value.external_rt_emails));
+const externalRtFirstInvalid = computed(() => externalRtParsed.value.invalidLines[0] || null);
+const externalRtCanStart = computed(() =>
+  externalRtParsed.value.emails.length > 0 && externalRtParsed.value.invalidLines.length === 0
+);
+const externalRtSummary = computed(() => {
+  const parsed = externalRtParsed.value;
+  if (parsed.invalidLines.length) return `格式错误 ${parsed.invalidLines.length} 行`;
+  if (parsed.emails.length) return `${parsed.emails.length} 个待补 RT`;
+  return "一行一个";
+});
+
 const visibleHealthChecks = computed(() => {
   const checks = configHealth.value?.checks || [];
   const important = checks.filter((c) => c.status !== "ok" || c.blocking);
@@ -1180,15 +1349,12 @@ function formatElapsed(s: number) {
 }
 
 function formatTs(ts: number) {
-  const d = new Date(ts * 1000);
-  return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}`;
+  return formatWebuiTimeFromEpochSeconds(ts);
 }
 
 function formatInventoryTs(ts: string) {
   if (!ts) return "—";
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return ts;
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+  return formatWebuiDateTime(ts) || ts;
 }
 
 function formatCooldown(seconds: number) {
@@ -1206,7 +1372,8 @@ function authSummary(acc: InventoryAccount) {
 
 function payStateLabel(acc: InventoryAccount) {
   if (acc.pay_state === "reusable") return "可复用";
-  if (acc.pay_state === "consumed") return "已消耗";
+  // Internal consumed means pay-only should not charge again; show it as paid in inventory.
+  if (acc.pay_state === "consumed") return "已支付";
   return "缺 auth";
 }
 
@@ -1227,9 +1394,10 @@ function rtStateLabel(acc: InventoryAccount) {
   }
 }
 
-function payBadgeClass(state: InventoryAccount["pay_state"]) {
-  if (state === "reusable") return "badge-ok";
-  if (state === "consumed") return "badge-err";
+function payBadgeClass(acc: InventoryAccount) {
+  // A paid account is not an error state for accessToken/RT backfill.
+  if (acc.pay_state === "reusable") return "badge-ok";
+  if (acc.pay_state === "consumed") return "badge-ok";
   return "badge-warn";
 }
 
@@ -1358,7 +1526,10 @@ function inventoryPrimaryIdentity(acc: InventoryAccount): string {
 }
 
 function inventorySecondaryIdentity(acc: InventoryAccount): string {
-  if (!isPhoneInventoryAccount(acc)) return "";
+  if (!isPhoneInventoryAccount(acc)) {
+    const phone = String(acc.phone_number || "").trim();
+    return phone ? `绑定手机号 ${phone}` : "";
+  }
   const email = acc.bound_email || acc.email || "";
   if (!email || email.endsWith("@phone.local") || email === inventoryPrimaryIdentity(acc)) return "";
   return `邮箱 ${email}`;
@@ -1401,6 +1572,16 @@ const unknownOrUncheckedIds = computed(() =>
   inventory.value.accounts
     .filter(a => a.last_check_status === "" || a.last_check_status === "unknown")
     .map(a => a.id)
+);
+const selectedExportableCredentialIds = computed(() =>
+  inventory.value.accounts
+    .filter(a => selectedIds.value.has(a.id) && (a.has_refresh_token || a.has_access_token))
+    .map(a => a.id)
+);
+const exportableCredentialCount = computed(() =>
+  selectedIds.value.size > 0
+    ? selectedExportableCredentialIds.value.length
+    : inventory.value.accounts.filter(a => a.has_refresh_token || a.has_access_token).length
 );
 
 async function runCheck(ids: number[], label: string) {
@@ -1468,20 +1649,12 @@ async function payOnlySelected() {
   if (!confirm(`对 ${emails.length} 个选中账号跑 pay-only？\n${preview}\n\n模式：${form.value.gopay ? "GoPay" : (form.value.paypal ? "PayPal" : "Card")}`)) return;
   starting.value = true;
   try {
-    await api.post("/run/start", {
-      mode: "single",
-      paypal: form.value.paypal,
-      gopay: form.value.gopay,
-      pay_only: true,
-      register_only: false,
-      register_mode: form.value.register_mode || "browser",
-      target_emails: emails,
-    });
+    await api.post("/run/start", buildSelectedPayOnlyPayload(form.value, emails));
     message.success(`已对 ${emails.length} 个账号启动 pay-only`);
     await refreshStatus();
     if (status.value.running) openStream();
   } catch (e: any) {
-    message.error(e?.response?.data?.detail || "启动失败");
+    message.error(healthErrorText(e) || "启动失败");
   } finally {
     starting.value = false;
   }
@@ -1494,23 +1667,84 @@ async function rtOnlySelected() {
   if (!confirm(`对 ${emails.length} 个选中账号跑 rt-only（只补 refresh_token，不付款）？\n${preview}`)) return;
   starting.value = true;
   try {
-    await api.post("/run/start", {
-      mode: "single",
-      paypal: false,
-      gopay: false,
-      pay_only: false,
-      register_only: false,
-      rt_only: true,
-      register_mode: form.value.register_mode || "browser",
-      target_emails: emails,
-    });
+    await api.post("/run/start", buildSelectedRtOnlyPayload(form.value, emails));
     message.success(`已对 ${emails.length} 个账号启动 rt-only`);
     await refreshStatus();
     if (status.value.running) openStream();
   } catch (e: any) {
-    message.error(e?.response?.data?.detail || "启动失败");
+    message.error(healthErrorText(e) || "启动失败");
   } finally {
     starting.value = false;
+  }
+}
+
+async function rtEmailOnlySelected() {
+  const emails = _selectedEmails();
+  if (!emails.length) { message.warning("没有选中账号"); return; }
+  const preview = emails.slice(0, 3).join(", ") + (emails.length > 3 ? `... 共 ${emails.length}` : "");
+  if (!confirm(`对 ${emails.length} 个选中账号跑无手机号 rt-only（只接邮箱验证码，不接手机号）？\n${preview}`)) return;
+  starting.value = true;
+  try {
+    await api.post("/run/start", buildSelectedNoPhoneRtOnlyPayload(form.value, emails));
+    message.success(`已对 ${emails.length} 个账号启动无手机号 rt-only`);
+    await refreshStatus();
+    if (status.value.running) openStream();
+  } catch (e: any) {
+    message.error(healthErrorText(e) || "启动失败");
+  } finally {
+    starting.value = false;
+  }
+}
+
+async function accessTokenOnlySelected() {
+  const emails = _selectedEmails();
+  if (!emails.length) { message.warning("没有选中账号"); return; }
+  const preview = emails.slice(0, 3).join(", ") + (emails.length > 3 ? `... 共 ${emails.length}` : "");
+  if (!confirm(`对 ${emails.length} 个选中账号补 accessToken（只登录，不付款，不补 RT）？\n${preview}`)) return;
+  starting.value = true;
+  try {
+    const payload = buildSelectedAccessTokenOnlyPayload(form.value, emails);
+    // Preview first so stale backends cannot silently turn accessToken-only into register/pay.
+    const previewResp = await api.post("/run/preview", payload);
+    assertSelectedAccessTokenOnlyPreview(previewResp.data?.cmd ?? previewResp.data?.cmd_str);
+    await api.post("/run/start", payload);
+    message.success(`已对 ${emails.length} 个账号启动 accessToken 补取`);
+    await refreshStatus();
+    if (status.value.running) openStream();
+  } catch (e: any) {
+    message.error(healthErrorText(e) || "启动失败");
+  } finally {
+    starting.value = false;
+  }
+}
+
+async function externalRtOnly() {
+  const rawText = externalRtTextareaEl.value?.value ?? form.value.external_rt_emails;
+  form.value.external_rt_emails = rawText;
+  const parsed = parseExternalRtEmails(rawText);
+  if (parsed.invalidLines.length) {
+    const first = parsed.invalidLines[0];
+    message.error(`第 ${first.line} 行邮箱格式错误：${first.text}`);
+    return;
+  }
+  const emails = parsed.emails;
+  if (!emails.length) {
+    message.warning("外部邮箱列表为空");
+    return;
+  }
+  const preview = emails.slice(0, 5).join(", ") + (emails.length > 5 ? `... 共 ${emails.length}` : "");
+  if (!confirm(`对 ${emails.length} 个外部已注册邮箱补 RT？\n${preview}\n\n密码统一使用：zdl6630441..`)) return;
+  externalRtBusy.value = true;
+  try {
+    await api.post("/run/start", buildExternalRtOnlyPayload(form.value, rawText));
+    message.success(`已对 ${emails.length} 个外部邮箱启动补 RT`);
+    lines.value = [];
+    await refreshStatus();
+    if (status.value.running) openStream();
+  } catch (e: any) {
+    message.error(healthErrorText(e) || "启动失败");
+  } finally {
+    externalRtBusy.value = false;
   }
 }
 
@@ -1531,6 +1765,32 @@ function planBadgeClass(p: string) {
   if (p === "team") return "badge-team";
   if (p === "plus") return "badge-plus";
   return "badge-ghost";
+}
+function confirmMarkPlus(acc: InventoryAccount) {
+  if (acc.plan_tag !== "free") return;
+  const identity = inventoryPrimaryIdentity(acc);
+  dialog.warning({
+    title: "确认标记为 PLUS？",
+    content: () => h("div", { style: "font-size:12px; line-height:1.6" }, [
+      h("div", "是否将该账号变为 PLUS？"),
+      h("div", { style: "margin-top:6px; color:#7a7363; word-break:break-all" }, identity),
+    ]),
+    positiveText: "是，标记为 PLUS",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      inventoryBusy.value = true;
+      try {
+        // 手动标记写入一条支付成功记录，库存刷新后会沿用现有 PLUS 推导逻辑。
+        await api.post("/inventory/accounts/mark-plus", { id: acc.id });
+        message.success(`${identity} 已标记为 PLUS`);
+        await refreshInventory();
+      } catch (e: any) {
+        message.error(`标记失败：${e?.response?.data?.detail || e?.message || e}`);
+      } finally {
+        inventoryBusy.value = false;
+      }
+    },
+  });
 }
 function cpaLabel(acc: InventoryAccount) {
   if (acc.cpa_pushed) return "✓ 已推 CPA";
@@ -1563,6 +1823,52 @@ async function pushCpa(ids: number[], label: string) {
 function pushOneToCpa(id: number) { pushCpa([id], "推送 CPA"); }
 function pushSelectedToCpa() { pushCpa(Array.from(selectedIds.value), "批量推送选中"); }
 function pushAllUnpushed() { pushCpa(unpushedIds.value, "推送所有未推送"); }
+
+async function inventoryExportErrorText(e: any): Promise<string> {
+  // responseType=blob 时后端 JSON 错误也会变成 Blob，需要读出来给用户看。
+  const data = e?.response?.data;
+  if (data instanceof Blob) {
+    try {
+      const text = await data.text();
+      const parsed = JSON.parse(text);
+      return parsed?.detail || text || e?.message || "导出失败";
+    } catch {
+      return e?.message || "导出失败";
+    }
+  }
+  return e?.response?.data?.detail || e?.message || String(e || "导出失败");
+}
+
+async function exportInventory(kind: InventoryExportKind) {
+  if (exportableCredentialCount.value <= 0) { message.warning("没有可导出的 refreshToken/accessToken 账号"); return; }
+  const ids = selectedIds.value.size > 0 ? Array.from(selectedIds.value) : [];
+  inventoryBusy.value = true;
+  try {
+    const r = await api.post(inventoryExportEndpoint(kind), { ids }, { responseType: "blob" });
+    const blob = r.data instanceof Blob
+      ? r.data
+      : new Blob([r.data], { type: "text/plain;charset=utf-8" });
+    const filename = filenameFromContentDisposition(
+      String(r.headers?.["content-disposition"] || ""),
+      inventoryExportFallbackFilename(kind),
+    );
+    // 用临时 a 标签触发 txt 下载，不把 token 内容放进页面状态里。
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    const count = Number(r.headers?.["x-export-count"] || 0);
+    message.success(`已导出 ${inventoryExportLabel(kind)} 文件：${count || exportableCredentialCount.value} 个账号`);
+  } catch (e: any) {
+    message.error(`导出失败：${await inventoryExportErrorText(e)}`);
+  } finally {
+    inventoryBusy.value = false;
+  }
+}
 
 async function refreshInventory() {
   if (inventoryLoading.value) return;
@@ -1859,13 +2165,17 @@ watch(
     form.value.mode, form.value.paypal, form.value.gopay, form.value.pay_only,
     form.value.register_only, form.value.batch, form.value.workers,
     form.value.self_dealer, form.value.count, form.value.register_mode,
+    form.value.payment_method,
     form.value.signup_method, form.value.registration_password, form.value.hero_sms_api_key,
     form.value.hero_sms_country_id, form.value.hero_sms_country_label,
     form.value.hero_sms_max_price, form.value.hero_sms_preferred_price,
     form.value.phone_code_wait_seconds, form.value.phone_code_timeout_windows,
     form.value.phone_code_poll_interval_seconds, form.value.phone_code_poll_rounds,
     form.value.phone_resend_attempts, form.value.phone_replacement_limit,
+    form.value.manual_phone_otp_text,
+    form.value.usms8_num, form.value.usms8_expiry, form.value.usms8_prefix,
     form.value.manual_login_email, form.value.manual_login_password,
+    form.value.paypal_checkout_sms_text, form.value.paypal_checkout_card_pool_text,
   ],
   () => {
     configHealth.value = null;
@@ -1882,6 +2192,7 @@ onMounted(async () => {
   try {
     await store.loadFromServer();
     const pm = (store.answers.payment as any)?.method;
+    form.value.payment_method = pm || "both";
     applyPhoneSignupAnswer((store.answers.phone_signup as any) || {});
     if (pm === "gopay") {
       form.value.gopay = true;
@@ -1966,6 +2277,100 @@ onBeforeUnmount(() => {
   background: var(--bg-panel);
 }
 .manual-login-hint { margin: 0; }
+.external-rt-box {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+.external-rt-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--fg-primary);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+}
+.external-rt-meta {
+  color: var(--fg-tertiary);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+.external-rt-textarea {
+  width: 100%;
+  min-height: 92px;
+  max-height: 180px;
+  resize: vertical;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  background: var(--bg-base);
+  color: var(--fg-primary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 9px 10px;
+  outline: none;
+}
+.external-rt-textarea:focus {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.external-rt-textarea:disabled {
+  color: var(--fg-tertiary);
+  cursor: not-allowed;
+}
+.external-rt-textarea::placeholder { color: var(--fg-tertiary); opacity: 0.65; }
+.external-rt-error { color: var(--err); margin: 0; word-break: break-all; }
+.paypal-checkout-box { gap: 10px; }
+.paypal-checkout-textarea { min-height: 74px; }
+.paypal-checkout-card-textarea { min-height: 160px; max-height: 260px; }
+.paypal-checkout-card-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(170px, 220px);
+  gap: 10px;
+  align-items: end;
+}
+.paypal-card-use-limit {
+  display: grid;
+  grid-template-columns: max-content minmax(56px, 1fr);
+  align-items: stretch;
+  border: 1px solid var(--border);
+  background: var(--bg-base);
+  min-height: 34px;
+}
+.paypal-card-use-limit span {
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  border-right: 1px solid var(--border);
+  color: var(--fg-tertiary);
+  font-size: 11px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+.paypal-card-use-limit input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  padding: 0 10px;
+  color: var(--fg-primary);
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+}
+.paypal-card-use-limit:focus-within {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.paypal-card-use-limit input:disabled {
+  color: var(--fg-tertiary);
+  cursor: not-allowed;
+}
 .reg-mode-label { color: var(--fg-tertiary); }
 .reg-mode-opt {
   display: inline-flex;
@@ -2029,6 +2434,24 @@ onBeforeUnmount(() => {
 .phone-field-grid {
   display: grid;
   gap: 8px;
+}
+.manual-phone-otp-box {
+  display: grid;
+  gap: 8px;
+  padding-top: 2px;
+}
+.manual-phone-otp-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+.manual-phone-otp-textarea {
+  min-height: 84px;
 }
 .phone-select-field,
 .phone-runtime-field {
@@ -2441,6 +2864,19 @@ onBeforeUnmount(() => {
 .badge-ghost { border-color: var(--border); color: var(--fg-tertiary); }
 .badge-plus { border-color: #2563eb; color: #2563eb; }
 .badge-team { border-color: #7c3aed; color: #7c3aed; }
+.inventory-plan-action {
+  font-family: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.inventory-plan-action:hover:not(:disabled) {
+  border-color: #ff5b5b;
+  color: #ff5b5b;
+}
+.inventory-plan-action:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
 .inventory-row-action {
   margin-left: auto;
   padding: 3px 9px;

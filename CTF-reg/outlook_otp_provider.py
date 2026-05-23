@@ -353,6 +353,7 @@ class OutlookOtpProvider:
         self.poll_interval_s = max(1.0, float(poll_interval_s or 2.0))
         self.http_proxy = _normalize_proxy_url(http_proxy) or _auto_local_outlook_proxy_url()
         self._request_proxies = _requests_proxy_map(self.http_proxy)
+        self._access_token_cache: dict[str, str] = {}
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler(_urllib_proxy_map(self.http_proxy))
         )
@@ -382,6 +383,12 @@ class OutlookOtpProvider:
         """Return the account to the pool or mark it consumed."""
         return outlook_otp_config.release_account(self.email, success=success, error=error)
 
+    def warm_access_token(self) -> None:
+        """Validate the checked-out Outlook refresh token before OpenAI signup starts."""
+        token = self._access_token("graph")
+        if token:
+            self._access_token_cache["graph"] = token
+
     def _post_token(self, endpoint: str, scope: str) -> dict[str, Any]:
         """Refresh a Microsoft OAuth access token against one candidate endpoint."""
         data = {
@@ -404,6 +411,9 @@ class OutlookOtpProvider:
 
     def _access_token(self, backend: str = "graph") -> str:
         """Try common Microsoft token endpoints/scopes used by Outlook imports."""
+        cached = self._access_token_cache.pop(backend, "")
+        if cached:
+            return cached
         errors: list[str] = []
         if backend == "imap":
             scopes = IMAP_TOKEN_SCOPES
@@ -428,7 +438,10 @@ class OutlookOtpProvider:
                 except Exception as exc:
                     errors.append(f"{endpoint}: {exc}")
         msg = "; ".join(errors[-4:]) or "unknown token error"
-        outlook_otp_config.mark_failed(self.email, msg)
+        if outlook_otp_config._is_permanent_account_failure(msg):
+            outlook_otp_config.mark_failed(self.email, msg)
+        else:
+            outlook_otp_config.release_account(self.email, success=False, error=msg)
         raise RuntimeError(f"Outlook OAuth 刷新 access_token 失败: {msg}")
 
     def _request_json(
@@ -611,8 +624,9 @@ class OutlookOtpProvider:
             parts.append(_html_to_text(content) if ctype == "text/html" else str(content))
         return "\n".join(part for part in parts if part)
 
-    def _imap_poll_once(self, target: str, accept_after: float) -> str:
+    def _imap_poll_once(self, target: str, accept_after: float, ignored_codes: Optional[set[str]] = None) -> str:
         """Read recent Outlook IMAP messages once and extract an OpenAI OTP."""
+        ignored = {str(code).strip() for code in (ignored_codes or set()) if str(code).strip()}
         conn = self._open_imap()
         try:
             for folder in IMAP_FOLDERS:
@@ -639,6 +653,9 @@ class OutlookOtpProvider:
                         message = {"subject": "", "bodyPreview": text, "body": {"content": text}}
                         code = extract_otp_from_message(message)
                         if code:
+                            if code in ignored:
+                                logger.info(f"[outlook-otp][imap] 跳过已失败 OTP email={target} folder={folder}")
+                                continue
                             logger.info(f"[outlook-otp][imap] 收到 OTP email={target} folder={folder}")
                             return code
                 except Exception as exc:
@@ -656,6 +673,7 @@ class OutlookOtpProvider:
         email_addr: str,
         timeout: int = 180,
         issued_after: Optional[float] = None,
+        ignored_codes: Optional[set[str]] = None,
     ) -> str:
         """Poll Outlook folders until a fresh OpenAI OTP message appears."""
         restore_mode = self._enter_outlook_network_mode()
@@ -665,7 +683,14 @@ class OutlookOtpProvider:
             outlook_access_token = ""
             if issued_after is None:
                 issued_after = time.time()
-            accept_after = max(0.0, float(issued_after) - 600.0)
+            ignored = {str(code).strip() for code in (ignored_codes or set()) if str(code).strip()}
+            # Keep a small clock-skew allowance, but do not accept the previous
+            # registration/login OTP from the same mailbox minutes earlier.
+            try:
+                accept_skew = max(0.0, float(os.getenv("OUTLOOK_OTP_ACCEPT_SKEW_SECONDS", "8") or 8))
+            except Exception:
+                accept_skew = 8.0
+            accept_after = max(0.0, float(issued_after) - accept_skew)
             timeout_s = max(30, int(timeout or 180))
             start = time.time()
             deadline = start + timeout_s
@@ -701,6 +726,9 @@ class OutlookOtpProvider:
                             continue
                         code = extract_otp_from_message(message)
                         if code:
+                            if code in ignored:
+                                logger.info(f"[outlook-otp] 跳过已失败 OTP email={target} folder={folder}")
+                                continue
                             logger.info(f"[outlook-otp] 收到 OTP email={target} folder={folder}")
                             return code
 
@@ -735,6 +763,9 @@ class OutlookOtpProvider:
                                     continue
                                 code = extract_otp_from_message(message)
                                 if code:
+                                    if code in ignored:
+                                        logger.info(f"[outlook-otp] Outlook API 跳过已失败 OTP email={target} folder={folder}")
+                                        continue
                                     logger.info(f"[outlook-otp] Outlook API 收到 OTP email={target} folder={folder}")
                                     return code
                     except Exception as exc:
@@ -743,7 +774,7 @@ class OutlookOtpProvider:
 
                 if graph_transport_errors or outlook_errors:
                     try:
-                        code = self._imap_poll_once(target, accept_after)
+                        code = self._imap_poll_once(target, accept_after, ignored_codes=ignored)
                         if code:
                             return code
                         logger.info("[outlook-otp] Graph/Outlook API 不稳定，已尝试 IMAP fallback，本轮未命中 OTP")

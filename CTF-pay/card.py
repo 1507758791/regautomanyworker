@@ -21,7 +21,10 @@ import json
 import os
 import random
 import re
+import signal
+import shlex
 import shutil
+import socket
 import socketserver
 import string
 import subprocess
@@ -41,6 +44,7 @@ _REPO_DIR_BOOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_DIR_BOOT not in sys.path:
     sys.path.insert(0, _REPO_DIR_BOOT)
 from webui.backend.db import get_db
+from webui.backend import manual_phone_otp
 try:
     from curl_cffi.requests import Session as CurlCffiSession
     _HAS_CURL_CFFI = True
@@ -49,14 +53,19 @@ except Exception:
     _HAS_CURL_CFFI = False
 
 
-_OUTPUT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "output")
+_REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_OUTPUT_DIR = os.path.abspath(os.path.expanduser(
+    os.environ.get("WEBUI_OUTPUT_DIR")
+    or os.environ.get("WEBUI_DATA_DIR")
+    or os.path.join(_REPO_DIR, "output")
+))
 os.makedirs(os.path.join(_OUTPUT_DIR, "logs"), exist_ok=True)
 LOG_FILE = os.path.join(_OUTPUT_DIR, "logs", "card.log")
+_CHECKOUT_POOL_LOCK = threading.Lock()
 
 # 让 `from cf_kv_otp_provider import ...` 在 card.py 直接执行/被 pipeline 子进程
 # 拉起时都能命中 `CTF-reg/` 下的实现。否则 RT / PayPal OTP 会在
 # `python CTF-pay/card.py ...` 的默认 sys.path 里找不到该模块。
-_REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _CTF_REG_DIR = os.path.join(_REPO_DIR, "CTF-reg")
 if os.path.isdir(_CTF_REG_DIR) and _CTF_REG_DIR not in sys.path:
     sys.path.insert(0, _CTF_REG_DIR)
@@ -506,7 +515,7 @@ def _provision_openai_auth_via_local_bundle(cfg: dict, fresh_cfg: dict) -> dict:
     with open(config_path, "r", encoding="utf-8") as f:
         ab_cfg = json.load(f)
 
-    # 强制走“新注册拿 fresh token”链路，避免复用已失效凭证。
+    # 强制走“本地认证拿 fresh token”链路，避免复用已失效凭证。
     if not auto_cfg.get("reuse_existing_auth", False):
         ab_cfg["session_token"] = ""
         ab_cfg["access_token"] = ""
@@ -546,8 +555,9 @@ def _provision_openai_auth_via_local_bundle(cfg: dict, fresh_cfg: dict) -> dict:
     proxy_url = _build_proxy_url_from_cfg(_resolve_proxy_cfg(cfg, fresh_proxy_cfg))
     if auto_cfg.get("use_ctf_proxy", True):
         ab_cfg["proxy"] = proxy_url or ""
-    elif auto_cfg.get("proxy") not in (None, ""):
-        ab_cfg["proxy"] = auto_cfg.get("proxy")
+    else:
+        # Direct protocol login must clear any proxy already present in CTF-reg config.
+        ab_cfg["proxy"] = auto_cfg.get("proxy") if auto_cfg.get("proxy") not in (None, "") else ""
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
@@ -618,16 +628,16 @@ print("LOCALAUTH_RESULT_JSON=" + json.dumps(result.to_dict(), ensure_ascii=False
         tmp_cfg.write("\n")
         tmp_cfg_path = tmp_cfg.name
 
-    _log(f"      [fresh] 本地注册配置: {config_path}")
+    _log(f"      [fresh] 本地认证配置: {config_path}")
     _log(f"      [fresh] 本地认证目录: {auth_bundle_dir}")
     if prefer_existing_account_login and login_email:
         _log(f"      [fresh] 本地认证模式: 协议登录已有账号 ({login_email})")
     else:
         _log("      [fresh] 本地认证模式: 新注册")
     if ab_cfg.get("proxy"):
-        _log(f"      [fresh] 本地注册代理: {ab_cfg.get('proxy')}")
+        _log(f"      [fresh] 本地认证代理: {ab_cfg.get('proxy')}")
     else:
-        _log("      [fresh] 本地注册代理: 无 (直连)")
+        _log("      [fresh] 本地认证代理: 无 (直连)")
 
     max_register_attempts = int(auto_cfg.get("max_register_attempts", 3) or 3)
     last_tail_lines: list[str] = []
@@ -706,7 +716,7 @@ print("LOCALAUTH_RESULT_JSON=" + json.dumps(result.to_dict(), ensure_ascii=False
                     break
 
             raise FreshCheckoutAuthError(
-                "本地注册流程失败"
+                "本地认证流程失败"
                 + (f" (exit={rc})" if rc else "")
                 + (f": {tail_lines[-1]}" if tail_lines else "")
             )
@@ -718,15 +728,21 @@ print("LOCALAUTH_RESULT_JSON=" + json.dumps(result.to_dict(), ensure_ascii=False
 
     if not isinstance(child_result, dict):
         raise FreshCheckoutAuthError(
-            "本地注册流程未返回有效 JSON 结果"
+            "本地认证流程未返回有效 JSON 结果"
             + (f": {last_tail_lines[-1]}" if last_tail_lines else "")
         )
 
     access_token = (child_result.get("access_token") or "").strip()
     session_token = (child_result.get("session_token") or "").strip()
     device_id = (child_result.get("device_id") or "").strip()
-    if not access_token or not session_token:
-        raise FreshCheckoutAuthError("本地注册完成，但未拿到有效 access_token/session_token")
+    allow_access_token_only = bool(auto_cfg.get("allow_access_token_only", False))
+    if allow_access_token_only:
+        if not (access_token or session_token):
+            raise FreshCheckoutAuthError("本地认证完成，但未拿到有效 access_token/session_token")
+    elif not (access_token and session_token):
+        # 旧注册/支付路径仍要求 session_token 与 access_token 同时存在；
+        # 只有选中 pay-only 长链接模式会显式打开 allow_access_token_only。
+        raise FreshCheckoutAuthError("本地认证完成，但未同时拿到有效 access_token/session_token")
 
     masked = {
         "email": child_result.get("email", ""),
@@ -747,12 +763,12 @@ print("LOCALAUTH_RESULT_JSON=" + json.dumps(result.to_dict(), ensure_ascii=False
                     "cookie_header": child_result.get("cookie_header", ""),
                 },
             )
-            _log(f"      [fresh] 已保存最新本地注册凭证 → {persist_to}")
+            _log(f"      [fresh] 已保存最新本地认证凭证 → {persist_to}")
         except Exception as e:
-            _log(f"      [fresh] 保存最新本地注册凭证失败: {e}")
+            _log(f"      [fresh] 保存最新本地认证凭证失败: {e}")
 
     _log(
-        "      [fresh] 本地注册成功: "
+        "      [fresh] 本地认证成功: "
         f"email={masked['email']} device_id={device_id} "
         f"access_token_len={masked['access_token_len']} "
         f"session_token_len={masked['session_token_len']} "
@@ -5241,11 +5257,4158 @@ def _safe_screenshot(page, path: str):
         pass
 
 
+def _camoufox_proxy_from_url(proxy_url: str, *, relay_port: int = 18899) -> dict | None:
+    """Convert the project proxy URL into the shape Camoufox expects."""
+    proxy_url = str(proxy_url or "").strip()
+    if not proxy_url:
+        return None
+    from urllib.parse import urlparse as _urlparse
+    pp = _urlparse(proxy_url)
+    if pp.scheme in ("socks5", "socks5h") and pp.username:
+        import socket as _sock
+        try:
+            with _sock.create_connection(("127.0.0.1", relay_port), timeout=2):
+                pass
+            _log(f"      [Browser] proxy: gost relay 127.0.0.1:{relay_port}")
+            return {"server": f"socks5://127.0.0.1:{relay_port}"}
+        except Exception:
+            _log(f"      [Browser] 需要 gost 中继: gost -L=socks5://:{relay_port} -F={proxy_url}")
+            return None
+    if not pp.scheme or not pp.hostname:
+        return None
+    if pp.hostname in ("127.0.0.1", "localhost", "::1") and pp.port:
+        import socket as _sock
+        try:
+            # A dead local relay leaves Camoufox on a blank loading page; fail
+            # before opening the visible browser so the operator sees the cause.
+            with _sock.create_connection((pp.hostname, pp.port), timeout=2):
+                pass
+        except Exception as e:
+            raise RuntimeError(f"本地代理未监听: {pp.hostname}:{pp.port}，无法打开 checkout 页面") from e
+    proxy = {"server": f"{pp.scheme}://{pp.hostname}:{pp.port}"}
+    if pp.username:
+        proxy["username"] = pp.username
+    if pp.password:
+        proxy["password"] = pp.password
+    _log(f"      [Browser] proxy: {pp.hostname}:{pp.port}")
+    return proxy
+
+
+def _gm_xmlhttp_request_for_checkout(browser_cfg: dict, payload: dict) -> dict:
+    """Provide the Tampermonkey GM_xmlhttpRequest API from Python, avoiding page CORS limits."""
+    method = str((payload or {}).get("method") or "GET").upper()
+    url = str((payload or {}).get("url") or "").strip()
+    parsed = urllib.parse.urlparse(url)
+    allowed_hosts = browser_cfg.get("user_script_connect_hosts") or ["meiguodizhi.com", "www.meiguodizhi.com"]
+    allowed = {str(host or "").strip().lower() for host in allowed_hosts if str(host or "").strip()}
+    if parsed.hostname and parsed.hostname.lower() not in allowed:
+        raise RuntimeError(f"GM_xmlhttpRequest host not allowed: {parsed.hostname}")
+    headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
+    timeout = float(browser_cfg.get("user_script_request_timeout", 20) or 20)
+    resp = requests.request(method, url, headers=headers, data=payload.get("data") or None, timeout=timeout)
+    return {
+        "status": resp.status_code,
+        "statusText": resp.reason,
+        "responseText": resp.text,
+        "finalUrl": resp.url,
+        "responseHeaders": "\n".join(f"{k}: {v}" for k, v in resp.headers.items()),
+    }
+
+
+def _checkout_env_or_browser_text(browser_cfg: dict, browser_name: str, env_name: str) -> str:
+    """Read checkout textarea config with WebUI env taking precedence over JSON defaults."""
+    env_value = os.environ.get(env_name)
+    if env_value is not None:
+        return str(env_value or "").strip()
+    return str((browser_cfg or {}).get(browser_name) or "").strip()
+
+
+def _parse_checkout_sms_pool(text: str) -> list[dict]:
+    """Parse rows like '+19432874284----https://...' for PayPal phone verification."""
+    pool: list[dict] = []
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "----" in line:
+            phone, url = line.split("----", 1)
+        elif "|" in line:
+            phone, url = line.split("|", 1)
+        else:
+            continue
+        phone = phone.strip()
+        url = url.strip()
+        digits = re.sub(r"\D+", "", phone)
+        if not digits or not url:
+            continue
+        paypal_phone = digits[1:] if digits.startswith("1") and len(digits) == 11 else digits
+        pool.append({
+            "phone": phone,
+            "phone_digits": digits,
+            "paypal_phone": paypal_phone,
+            "url": url,
+        })
+    return pool
+
+
+def _normalize_checkout_card_key(key: str) -> str:
+    """Map pasted card labels to the small field set the browser helper needs."""
+    cleaned = re.sub(r"[\s_\-]+", " ", str(key or "").strip().upper())
+    if cleaned == "NUMBER":
+        return "number"
+    if cleaned in {"CVV", "CVC", "CVV/CVC", "CVV CVC"}:
+        return "cvv"
+    if cleaned == "EXPIRY":
+        return "expiry"
+    if cleaned == "NAME":
+        return "name"
+    if cleaned == "ADDRESS":
+        return "address"
+    if cleaned == "COUNTRY":
+        return "country"
+    if cleaned == "BRAND":
+        return "brand"
+    return ""
+
+
+def _normalize_checkout_card_expiry(value: str) -> str:
+    """Convert '06/2028' into the PayPal-style '06 / 28' text."""
+    match = re.search(r"(\d{1,2})\s*[/\-\s]\s*(\d{2,4})", str(value or ""))
+    if not match:
+        return str(value or "").strip()
+    month = int(match.group(1))
+    year = match.group(2)
+    yy = year[-2:]
+    return f"{month:02d} / {yy}"
+
+
+def _checkout_card_from_mapping(source: dict) -> dict:
+    def pick(*names: str) -> str:
+        normalized = {
+            re.sub(r"[^A-Z0-9]+", "", str(k).upper()): v
+            for k, v in source.items()
+        }
+        for name in names:
+            value = normalized.get(re.sub(r"[^A-Z0-9]+", "", name.upper()))
+            if value is not None:
+                return str(value).strip()
+        return ""
+
+    expiry = pick("expiry", "expiration", "expirationDate", "expiration_date", "expDate", "exp")
+    if not expiry:
+        month = pick("exp_month", "expMonth", "month", "mm")
+        year = pick("exp_year", "expYear", "year", "yyyy", "yy")
+        if month and year:
+            expiry = f"{month}/{year}"
+
+    return {
+        "number": re.sub(r"\D+", "", pick("number", "cardNumber", "card_number", "card no", "cc", "card", "creditCardNumber", "credit_card_number")),
+        "name": pick("name", "cardholder", "cardholderName", "card holder"),
+        "address": pick("address", "billingAddress", "address1", "line1", "billingLine1"),
+        "cvv": re.sub(r"\D+", "", pick("cvv", "cvc", "cvv/cvc", "cvv2", "cvc2", "securityCode")),
+        "expiry": _normalize_checkout_card_expiry(expiry),
+    }
+
+
+def _parse_checkout_card_json_pool(text: str) -> list[dict]:
+    raw = str(text or "").strip()
+    if not raw or raw[0] not in "[{":
+        return []
+
+    decoder = json.JSONDecoder()
+    values = []
+    pos = 0
+    while pos < len(raw):
+        while pos < len(raw) and raw[pos].isspace():
+            pos += 1
+        if pos >= len(raw):
+            break
+        try:
+            value, pos = decoder.raw_decode(raw, pos)
+        except ValueError:
+            return []
+        values.append(value)
+
+    def collect(value) -> list[dict]:
+        if isinstance(value, list):
+            out: list[dict] = []
+            for item in value:
+                out.extend(collect(item))
+            return out
+        if isinstance(value, dict):
+            nested = (
+                value.get("cards") or value.get("Cards") or value.get("creditCard")
+                or value.get("CreditCard") or value.get("data") or value.get("result")
+                or value.get("results")
+            )
+            if isinstance(nested, list):
+                return collect(nested)
+            card = _checkout_card_from_mapping(value)
+            return [card] if card["number"] else []
+        return []
+
+    cards: list[dict] = []
+    for value in values:
+        cards.extend(collect(value))
+    return cards
+
+
+def _parse_checkout_card_pool(text: str) -> list[dict]:
+    """Parse JSON arrays or legacy card blocks and keep only fields the page can fill."""
+    json_cards = _parse_checkout_card_json_pool(text)
+    if json_cards:
+        return json_cards
+
+    cards: list[dict] = []
+    current: dict = {}
+
+    def flush_current() -> None:
+        if current.get("number"):
+            card = _checkout_card_from_mapping(current)
+            if card["number"]:
+                cards.append(card)
+
+    for raw_line in str(text or "").replace("\xa0", " ").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        marker = re.match(r"^\d+\.\s*(.*)$", line)
+        if marker:
+            flush_current()
+            current = {}
+            line = marker.group(1).strip()
+            if not line:
+                continue
+        match = re.match(r"^([A-Za-z][A-Za-z/\s_-]*?)\s*[:：]\s*(.+)$", line)
+        if not match:
+            continue
+        key = _normalize_checkout_card_key(match.group(1))
+        if not key:
+            continue
+        current[key] = match.group(2).strip()
+    flush_current()
+    return cards
+
+
+def _checkout_cards_from_payment_config(cfg: dict) -> list[dict]:
+    """Use the main payment cards as the Firefox checkout fallback card pool."""
+    cards: list[dict] = []
+    for item in (cfg or {}).get("cards") or []:
+        if not isinstance(item, dict):
+            continue
+        source = dict(item)
+        if source.get("cvc") and not source.get("cvv"):
+            source["cvv"] = source.get("cvc")
+        if not source.get("expiry") and (source.get("exp_month") or source.get("exp_year")):
+            source["expiry"] = f"{source.get('exp_month', '')}/{source.get('exp_year', '')}"
+        address = source.get("address")
+        if isinstance(address, dict):
+            # PayPal's visible form wants the street line, not the whole billing-address object.
+            source["address"] = address.get("line1") or address.get("address1") or address.get("street") or ""
+        card = _checkout_card_from_mapping(source)
+        if card.get("number"):
+            cards.append(card)
+    return cards
+
+
+def _checkout_card_use_limit(browser_cfg: dict) -> int:
+    """Read the per-card checkout usage limit, defaulting to one fill per card."""
+    raw = (
+        os.environ.get("PAYPAL_CHECKOUT_CARD_USE_LIMIT")
+        if os.environ.get("PAYPAL_CHECKOUT_CARD_USE_LIMIT") is not None
+        else (browser_cfg or {}).get("checkout_card_use_limit", 1)
+    )
+    try:
+        return max(1, int(raw))
+    except Exception:
+        return 1
+
+
+def _checkout_card_number(card: dict) -> str:
+    """Use the card number as the stable key for usage and exhaustion state."""
+    return re.sub(r"\D+", "", str((card or {}).get("number") or ""))
+
+
+_US_STATE_TO_ABBR = {
+    "ALABAMA": "AL", "ALASKA": "AK", "ARIZONA": "AZ", "ARKANSAS": "AR", "CALIFORNIA": "CA",
+    "COLORADO": "CO", "CONNECTICUT": "CT", "DELAWARE": "DE", "FLORIDA": "FL", "GEORGIA": "GA",
+    "HAWAII": "HI", "IDAHO": "ID", "ILLINOIS": "IL", "INDIANA": "IN", "IOWA": "IA",
+    "KANSAS": "KS", "KENTUCKY": "KY", "LOUISIANA": "LA", "MAINE": "ME", "MARYLAND": "MD",
+    "MASSACHUSETTS": "MA", "MICHIGAN": "MI", "MINNESOTA": "MN", "MISSISSIPPI": "MS",
+    "MISSOURI": "MO", "MONTANA": "MT", "NEBRASKA": "NE", "NEVADA": "NV", "NEW HAMPSHIRE": "NH",
+    "NEW JERSEY": "NJ", "NEW MEXICO": "NM", "NEW YORK": "NY", "NORTH CAROLINA": "NC",
+    "NORTH DAKOTA": "ND", "OHIO": "OH", "OKLAHOMA": "OK", "OREGON": "OR", "PENNSYLVANIA": "PA",
+    "RHODE ISLAND": "RI", "SOUTH CAROLINA": "SC", "SOUTH DAKOTA": "SD", "TENNESSEE": "TN",
+    "TEXAS": "TX", "UTAH": "UT", "VERMONT": "VT", "VIRGINIA": "VA", "WASHINGTON": "WA",
+    "WEST VIRGINIA": "WV", "WISCONSIN": "WI", "WYOMING": "WY",
+    "DISTRICT OF COLUMBIA": "DC",
+}
+
+
+def _normalize_checkout_state(value: str, country: str = "US") -> str:
+    """Normalize full US state names to Stripe's two-letter values when possible."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if str(country or "").upper() == "US":
+        upper = re.sub(r"\s+", " ", text.upper())
+        if upper in _US_STATE_TO_ABBR:
+            return _US_STATE_TO_ABBR[upper]
+        if re.fullmatch(r"[A-Z]{2}", upper):
+            return upper
+    return text
+
+
+def _checkout_billing_address_for_browser(browser_cfg: dict) -> dict:
+    """Return a stable US billing address for hosted checkout's manual address fields."""
+    default = {
+        "country": "US",
+        "line1": "101 Mission St",
+        "city": "San Francisco",
+        "state": "CA",
+        "postal_code": "94105",
+    }
+    raw = (browser_cfg or {}).get("checkout_billing_address")
+    source = raw if isinstance(raw, dict) else {}
+
+    def pick(*names: str) -> str:
+        for name in names:
+            value = source.get(name)
+            if value not in (None, ""):
+                return str(value).strip()
+        for name in names:
+            value = (browser_cfg or {}).get(f"checkout_billing_{name}")
+            if value not in (None, ""):
+                return str(value).strip()
+        return ""
+
+    country = (pick("country") or default["country"]).upper()
+    postal = pick("postal_code", "postal", "zip", "zipcode")
+    postal_digits = re.sub(r"\D+", "", postal)
+    if country == "US" and len(postal_digits) >= 5:
+        postal = postal_digits[:5]
+
+    address = {
+        "country": country,
+        "line1": pick("line1", "address", "street", "address1") or default["line1"],
+        "city": pick("city", "locality") or default["city"],
+        "state": _normalize_checkout_state(pick("state", "province", "region") or default["state"], country),
+        "postal_code": postal or default["postal_code"],
+    }
+    return address
+
+
+def _checkout_card_pool_state_path() -> str:
+    """Keep generated checkout cards separate from the older round-robin index file."""
+    return os.path.join(_OUTPUT_DIR, "paypal_checkout_card_pool_state.json")
+
+
+def _checkout_empty_card_pool_state() -> dict:
+    """Return the on-disk shape used for generated cards and per-card usage counters."""
+    return {
+        "generated_cards": [],
+        "generated_usage": {},
+        "generated_fetched_total": 0,
+        "generated_used_total": 0,
+        "generated_last_fetch_count": 0,
+        "generated_used_since_last_fetch": 0,
+        "generated_refill_count": 0,
+        "manual_usage": {},
+        "manual_used_total": 0,
+        "manual_exhausted": [],
+        "manual_source_hash": "",
+        "cursor": 0,
+        "selection_count": 0,
+        "last_selected_source": "",
+        "last_selected_last4": "",
+        "last_selected_at": "",
+    }
+
+
+def _checkout_state_int(value, default: int = 0) -> int:
+    """Parse persisted counters defensively because users may edit the JSON by hand."""
+    try:
+        return int(value)
+    except Exception:
+        return default
+
+
+def _load_checkout_card_pool_state() -> dict:
+    """Load card pool state defensively so a corrupt file does not block checkout."""
+    state = _checkout_empty_card_pool_state()
+    try:
+        loaded = json.loads(open(_checkout_card_pool_state_path(), "r", encoding="utf-8").read())
+    except Exception:
+        return state
+    if not isinstance(loaded, dict):
+        return state
+    cursor = _checkout_state_int(loaded.get("cursor"), 0)
+    generated_cards = loaded.get("generated_cards") if isinstance(loaded.get("generated_cards"), list) else []
+    generated_used_total = _checkout_state_int(loaded.get("generated_used_total"), 0)
+    generated_fetched_total = _checkout_state_int(loaded.get("generated_fetched_total"), 0)
+    if generated_fetched_total <= 0 and generated_cards and generated_used_total > 0:
+        # Older state files did not record fetch totals; preserve a useful observed total.
+        generated_fetched_total = len(generated_cards) + generated_used_total
+    state.update({
+        "generated_cards": generated_cards,
+        "generated_usage": loaded.get("generated_usage") if isinstance(loaded.get("generated_usage"), dict) else {},
+        "generated_fetched_total": generated_fetched_total,
+        "generated_used_total": generated_used_total,
+        "generated_last_fetch_count": _checkout_state_int(loaded.get("generated_last_fetch_count"), 0),
+        "generated_used_since_last_fetch": _checkout_state_int(loaded.get("generated_used_since_last_fetch"), 0),
+        "generated_refill_count": _checkout_state_int(loaded.get("generated_refill_count"), 0),
+        "manual_usage": loaded.get("manual_usage") if isinstance(loaded.get("manual_usage"), dict) else {},
+        "manual_used_total": _checkout_state_int(loaded.get("manual_used_total"), 0),
+        "manual_exhausted": loaded.get("manual_exhausted") if isinstance(loaded.get("manual_exhausted"), list) else [],
+        "manual_source_hash": str(loaded.get("manual_source_hash") or ""),
+        "cursor": cursor,
+        "selection_count": _checkout_state_int(loaded.get("selection_count"), cursor),
+        "last_selected_source": str(loaded.get("last_selected_source") or ""),
+        "last_selected_last4": str(loaded.get("last_selected_last4") or ""),
+        "last_selected_at": str(loaded.get("last_selected_at") or ""),
+    })
+    return state
+
+
+def _save_checkout_card_pool_state(state: dict) -> None:
+    """Persist pool state after each selected card so parallel launches share usage."""
+    try:
+        os.makedirs(os.path.dirname(_checkout_card_pool_state_path()), exist_ok=True)
+        with open(_checkout_card_pool_state_path(), "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, separators=(",", ":"))
+    except Exception as e:
+        _log(f"      [Browser] 保存 checkout 卡池状态失败: {e}")
+
+
+def _parse_generated_checkout_cards(text: str) -> list[dict]:
+    """Normalize VCC generator JSON/text into the same card shape as pasted pools."""
+    cards = _parse_checkout_card_json_pool(text)
+    if cards:
+        return cards
+    return _parse_checkout_card_pool(text)
+
+
+def _fetch_checkout_generated_cards(browser_cfg: dict) -> list[dict]:
+    """Fetch a batch of fallback cards when the configured checkout card pool is empty."""
+    url = str(
+        os.environ.get("PAYPAL_CHECKOUT_CARD_GENERATOR_URL")
+        or (browser_cfg or {}).get("checkout_card_generator_url")
+        or "https://www.vccgenerator.org/fetchdata/generate-home-credit-card/"
+    ).strip()
+    payload = {
+        "brand": str(os.environ.get("PAYPAL_CHECKOUT_CARD_GENERATOR_BRAND") or (browser_cfg or {}).get("checkout_card_generator_brand") or "MASTERCARD"),
+        "country": str(os.environ.get("PAYPAL_CHECKOUT_CARD_GENERATOR_COUNTRY") or (browser_cfg or {}).get("checkout_card_generator_country") or "UNITED STATES"),
+        "bank": str(os.environ.get("PAYPAL_CHECKOUT_CARD_GENERATOR_BANK") or (browser_cfg or {}).get("checkout_card_generator_bank") or "BOFI FEDERAL BANK"),
+        "cvv": "",
+        "date": "",
+        "year": str(os.environ.get("PAYPAL_CHECKOUT_CARD_GENERATOR_YEAR") or (browser_cfg or {}).get("checkout_card_generator_year") or "2027"),
+        "range": str(os.environ.get("PAYPAL_CHECKOUT_CARD_GENERATOR_RANGE") or (browser_cfg or {}).get("checkout_card_generator_range") or "500 - 1000"),
+        "amount": str(os.environ.get("PAYPAL_CHECKOUT_CARD_GENERATOR_AMOUNT") or (browser_cfg or {}).get("checkout_card_generator_amount") or "20"),
+        "dataformat": "JSON",
+        "pin": "on",
+    }
+    timeout = float((browser_cfg or {}).get("checkout_card_generator_timeout", 20) or 20)
+    try:
+        resp = requests.post(url, data=payload, timeout=timeout)
+        if getattr(resp, "status_code", 0) in (403, 429) and _HAS_CURL_CFFI:
+            # The generator is often behind Cloudflare; curl_cffi's browser
+            # impersonation reaches the same endpoint that a normal browser can.
+            with CurlCffiSession(impersonate="chrome120") as session:
+                resp = session.post(url, data=payload, timeout=timeout)
+        if hasattr(resp, "raise_for_status"):
+            resp.raise_for_status()
+        cards = _parse_generated_checkout_cards(getattr(resp, "text", ""))
+        _log(f"      [Browser] checkout 卡池自动补卡: fetched={len(cards)} url={url}")
+        return cards
+    except Exception as e:
+        _log(f"      [Browser] checkout 卡池自动补卡失败: {e}")
+        return []
+
+
+def _reset_manual_card_usage_if_source_changed(state: dict, card_text: str) -> None:
+    """Reset manual-card counters when the operator changes the pasted textarea pool."""
+    source_hash = hashlib.sha256(str(card_text or "").strip().encode("utf-8")).hexdigest() if str(card_text or "").strip() else ""
+    if state.get("manual_source_hash") == source_hash:
+        return
+    state["manual_source_hash"] = source_hash
+    state["manual_usage"] = {}
+    state["manual_exhausted"] = []
+
+
+def _available_checkout_card_entries(state: dict, manual_cards: list[dict], use_limit: int) -> list[tuple[str, dict]]:
+    """Build the ordered card list, filtering cards that already reached their limit."""
+    entries: list[tuple[str, dict]] = []
+    manual_exhausted = {str(value) for value in (state.get("manual_exhausted") or [])}
+    manual_usage = state.get("manual_usage") if isinstance(state.get("manual_usage"), dict) else {}
+    generated_usage = state.get("generated_usage") if isinstance(state.get("generated_usage"), dict) else {}
+    seen_numbers: set[str] = set()
+
+    for card in manual_cards:
+        number = _checkout_card_number(card)
+        if not number or number in seen_numbers or number in manual_exhausted:
+            continue
+        if int(manual_usage.get(number) or 0) < use_limit:
+            entries.append(("manual", card))
+            seen_numbers.add(number)
+
+    for card in state.get("generated_cards") or []:
+        number = _checkout_card_number(card)
+        if not number or number in seen_numbers:
+            continue
+        if int(generated_usage.get(number) or 0) < use_limit:
+            entries.append(("generated", card))
+            seen_numbers.add(number)
+    return entries
+
+
+def _append_generated_checkout_cards(state: dict, cards: list[dict]) -> int:
+    """Append newly generated cards while preserving first-seen order and de-duping numbers."""
+    existing = {_checkout_card_number(card) for card in (state.get("generated_cards") or [])}
+    generated_cards = list(state.get("generated_cards") or [])
+    added = 0
+    for card in cards:
+        number = _checkout_card_number(card)
+        if not number or number in existing:
+            continue
+        generated_cards.append(card)
+        existing.add(number)
+        added += 1
+    state["generated_cards"] = generated_cards
+    if added:
+        # These counters make "remaining cards" explainable across multiple refills.
+        state["generated_fetched_total"] = _checkout_state_int(state.get("generated_fetched_total"), 0) + added
+        state["generated_last_fetch_count"] = added
+        state["generated_used_since_last_fetch"] = 0
+        state["generated_refill_count"] = _checkout_state_int(state.get("generated_refill_count"), 0) + 1
+    return added
+
+
+def _mark_checkout_card_used(state: dict, source: str, card: dict, use_limit: int) -> None:
+    """Increment usage immediately because the browser will fill the selected card."""
+    number = _checkout_card_number(card)
+    if not number:
+        return
+    state["selection_count"] = _checkout_state_int(state.get("selection_count"), 0) + 1
+    state["last_selected_source"] = source
+    state["last_selected_last4"] = number[-4:]
+    state["last_selected_at"] = datetime.now(timezone.utc).isoformat()
+    if source == "generated":
+        state["generated_used_total"] = _checkout_state_int(state.get("generated_used_total"), 0) + 1
+        state["generated_used_since_last_fetch"] = (
+            _checkout_state_int(state.get("generated_used_since_last_fetch"), 0) + 1
+        )
+    else:
+        state["manual_used_total"] = _checkout_state_int(state.get("manual_used_total"), 0) + 1
+    usage_key = "generated_usage" if source == "generated" else "manual_usage"
+    usage = state.get(usage_key) if isinstance(state.get(usage_key), dict) else {}
+    count = int(usage.get(number) or 0) + 1
+    usage[number] = count
+    state[usage_key] = usage
+    if count < use_limit:
+        return
+    if source == "generated":
+        state["generated_cards"] = [
+            item for item in (state.get("generated_cards") or [])
+            if _checkout_card_number(item) != number
+        ]
+        usage.pop(number, None)
+    else:
+        exhausted = [str(value) for value in (state.get("manual_exhausted") or [])]
+        if number not in exhausted:
+            exhausted.append(number)
+        state["manual_exhausted"] = exhausted
+
+
+def _checkout_runtime_cards_for_browser(browser_cfg: dict, manual_cards: list[dict], card_text: str, advance_pool: bool) -> tuple[list[dict], int]:
+    """Select the single card for this browser launch, replenishing fallback cards if needed."""
+    if not advance_pool:
+        return manual_cards, 0
+    use_limit = _checkout_card_use_limit(browser_cfg)
+    with _CHECKOUT_POOL_LOCK:
+        state = _load_checkout_card_pool_state()
+        _reset_manual_card_usage_if_source_changed(state, card_text)
+        entries = _available_checkout_card_entries(state, manual_cards, use_limit)
+        if not entries:
+            _append_generated_checkout_cards(state, _fetch_checkout_generated_cards(browser_cfg))
+            entries = _available_checkout_card_entries(state, manual_cards, use_limit)
+        if not entries:
+            _save_checkout_card_pool_state(state)
+            return [], 0
+        index = int(state.get("cursor") or 0) % len(entries)
+        source, selected = entries[index]
+        state["cursor"] = int(state.get("cursor") or 0) + 1
+        _mark_checkout_card_used(state, source, selected, use_limit)
+        _save_checkout_card_pool_state(state)
+        selected_number = _checkout_card_number(selected)
+        # Log counts instead of full card data so pool depletion is visible without leaking numbers.
+        _log(
+            "      [Browser] checkout 卡池选择: "
+            f"source={source} last4={selected_number[-4:] if selected_number else ''} "
+            f"use_limit={use_limit} generated_remaining={len(state.get('generated_cards') or [])} "
+            f"generated_used_total={_checkout_state_int(state.get('generated_used_total'), 0)} "
+            f"generated_used_since_last_fetch={_checkout_state_int(state.get('generated_used_since_last_fetch'), 0)} "
+            f"manual_exhausted={len(state.get('manual_exhausted') or [])}"
+        )
+        return [selected], 0
+
+
+def _checkout_userscript_runtime_config(cfg: dict, advance_pool: bool = False) -> dict:
+    """Build the sanitized runtime data injected into the visible PayPal page."""
+    browser_cfg = cfg.get("paypal_browser") if isinstance(cfg.get("paypal_browser"), dict) else {}
+    sms_text = _checkout_env_or_browser_text(browser_cfg, "checkout_sms_text", "PAYPAL_CHECKOUT_SMS_TEXT")
+    card_text = _checkout_env_or_browser_text(browser_cfg, "checkout_card_pool_text", "PAYPAL_CHECKOUT_CARD_POOL_TEXT")
+    sms_pool = _parse_checkout_sms_pool(sms_text)
+    cards = _parse_checkout_card_pool(card_text)
+    if not cards:
+        cards = _checkout_cards_from_payment_config(cfg)
+        if cards:
+            # Tie usage counters to the real fallback source when the browser textarea is empty.
+            card_text = json.dumps((cfg or {}).get("cards") or [], sort_keys=True, ensure_ascii=False)
+    cards, card_index = _checkout_runtime_cards_for_browser(browser_cfg, cards, card_text, advance_pool)
+    connect_hosts = []
+    for entry in sms_pool:
+        host = urllib.parse.urlparse(str(entry.get("url") or "")).hostname
+        if host:
+            connect_hosts.append(host.lower())
+    sms_index = _checkout_next_pool_index("sms", len(sms_pool)) if advance_pool and sms_pool else 0
+    return {
+        "sms_pool": sms_pool,
+        "sms_index": sms_index,
+        "cards": cards,
+        "card_index": card_index,
+        "billing_address": _checkout_billing_address_for_browser(browser_cfg),
+        "connect_hosts": sorted(set(connect_hosts)),
+    }
+
+
+def _checkout_next_pool_index(name: str, count: int) -> int:
+    """Advance a tiny JSON counter so separate pay-only browser launches cycle pools."""
+    if count <= 0:
+        return 0
+    state_path = os.path.join(_OUTPUT_DIR, "paypal_checkout_pool_state.json")
+    with _CHECKOUT_POOL_LOCK:
+        try:
+            state = json.loads(open(state_path, "r", encoding="utf-8").read())
+        except Exception:
+            state = {}
+        try:
+            current = int(state.get(name) or 0)
+        except Exception:
+            current = 0
+        index = current % count
+        state[name] = current + 1
+        try:
+            with open(state_path, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            pass
+    return index
+
+
+def _extract_checkout_sms_code(text: str, ignored_codes: set[str] | None = None) -> str:
+    """Return the first usable 6-digit code from arbitrary SMS API JSON or text."""
+    raw = str(text or "")
+    try:
+        payload = json.loads(raw)
+        raw = json.dumps(payload, ensure_ascii=False)
+    except Exception:
+        pass
+    ignored = {str(code).strip() for code in (ignored_codes or set()) if re.fullmatch(r"\d{6}", str(code).strip())}
+    for match in re.finditer(r"(?<!\d)(\d{6})(?!\d)", raw):
+        code = match.group(1)
+        if code not in ignored:
+            return code
+    return ""
+
+
+def _load_checkout_userscript(cfg: dict, browser_cfg: dict) -> tuple[str, str]:
+    """Resolve and read the checkout helper script configured for the visible browser flow."""
+    raw_path = (
+        browser_cfg.get("user_script_path")
+        or os.environ.get("PAYPAL_OPEN_USER_SCRIPT_PATH")
+        or os.environ.get("CHECKOUT_OPEN_USER_SCRIPT_PATH")
+        or ""
+    )
+    script_path = _resolve_config_relative_path(cfg, raw_path, "")
+    if not script_path:
+        return "", ""
+    if not os.path.exists(script_path):
+        _log(f"      [Browser] user script 不存在，跳过注入: {script_path}")
+        return "", ""
+    try:
+        return script_path, open(script_path, "r", encoding="utf-8").read()
+    except Exception as e:
+        _log(f"      [Browser] 读取 user script 失败，跳过注入: {e}")
+        return "", ""
+
+
+def _checkout_browser_int(browser_cfg: dict, name: str, default: int, minimum: int, maximum: int) -> int:
+    """Read browser timing config defensively so bad UI input cannot break injection."""
+    try:
+        raw_value = browser_cfg.get(name, default)
+        value = int(default if raw_value in (None, "") else raw_value)
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(value, maximum))
+
+
+def _adapt_checkout_userscript_for_wrapper(script_body: str) -> str:
+    """Broaden the uploaded PayPal path checks without editing the user's script file."""
+    replacements = {
+        "host.includes('paypal.com') && path === '/pay'":
+            "host.includes('paypal.com') && window.__ccpayIsPaypalLoginPage(path)",
+        'host.includes("paypal.com") && path === "/pay"':
+            'host.includes("paypal.com") && window.__ccpayIsPaypalLoginPage(path)',
+        "host.includes('paypal.com') && path.includes('/checkoutweb/')":
+            "host.includes('paypal.com') && window.__ccpayIsPaypalCheckoutPage(path)",
+        'host.includes("paypal.com") && path.includes("/checkoutweb/")':
+            'host.includes("paypal.com") && window.__ccpayIsPaypalCheckoutPage(path)',
+        "t === 'Continue' || t === 'Agree'":
+            "t === 'Continue' || t === 'Agree' || t === 'Create an Account' || t === 'Create account' || t === 'Agree & Create Account'",
+        't === "Continue" || t === "Agree"':
+            't === "Continue" || t === "Agree" || t === "Create an Account" || t === "Create account" || t === "Agree & Create Account"',
+    }
+    adapted = script_body
+    for old, new in replacements.items():
+        adapted = adapted.replace(old, new)
+    return adapted
+
+
+def _js_literal(value: str) -> str:
+    """Encode a Python string as a safe JavaScript literal for source patching."""
+    return json.dumps(str(value or ""), ensure_ascii=True)
+
+
+def _adapt_checkout_userscript_runtime_values(script_body: str, runtime_config: dict) -> str:
+    """Patch the uploaded script's static PayPal values so its one allowed run uses UI config."""
+    adapted = script_body
+    sms_pool = runtime_config.get("sms_pool") if isinstance(runtime_config.get("sms_pool"), list) else []
+    cards = runtime_config.get("cards") if isinstance(runtime_config.get("cards"), list) else []
+    try:
+        sms_index = int(runtime_config.get("sms_index") or 0)
+    except Exception:
+        sms_index = 0
+    try:
+        card_index = int(runtime_config.get("card_index") or 0)
+    except Exception:
+        card_index = 0
+    sms = sms_pool[sms_index % len(sms_pool)] if sms_pool else {}
+    card = cards[card_index % len(cards)] if cards else {}
+    replacements = {
+        "phone": sms.get("paypal_phone") if isinstance(sms, dict) else "",
+        "cardNumber": card.get("number") if isinstance(card, dict) else "",
+        "cardExpiry": card.get("expiry") if isinstance(card, dict) else "",
+        "cardCvv": card.get("cvv") if isinstance(card, dict) else "",
+    }
+    for key, value in replacements.items():
+        if value:
+            adapted = re.sub(rf"({re.escape(key)}\s*:\s*)['\"][^'\"]*['\"]", rf"\1{_js_literal(value)}", adapted)
+    name = str(card.get("name") or "").strip() if isinstance(card, dict) else ""
+    if name:
+        parts = name.split()
+        first_name = parts[0]
+        last_name = " ".join(parts[1:]) if len(parts) > 1 else parts[0]
+        adapted = re.sub(r"fill\('firstName',\s*['\"][^'\"]*['\"]\);", f"fill('firstName', {_js_literal(first_name)});", adapted)
+        adapted = re.sub(r"fill\('lastName',\s*['\"][^'\"]*['\"]\);", f"fill('lastName', {_js_literal(last_name)});", adapted)
+    address = str(card.get("address") or "").strip() if isinstance(card, dict) else ""
+    if address:
+        adapted = re.sub(r"fill\('billingLine1',\s*addr\.street\);", f"fill('billingLine1', {_js_literal(address)});", adapted)
+    return adapted
+
+
+def _checkout_userscript_document_guard() -> str:
+    """Return JS that keeps checkout automation out of captcha and child frames."""
+    return """
+  window.__ccpayShouldRunCheckoutAutomation = window.__ccpayShouldRunCheckoutAutomation || function () {
+    const host = String(location.host || '').toLowerCase();
+    if (window.top !== window) {
+      return false;
+    }
+    if (!host) {
+      return false;
+    }
+    if (host === 'pay.openai.com' || host === 'checkout.stripe.com') {
+      return true;
+    }
+    if (host === 'paypal.com' || host === 'www.paypal.com') {
+      return true;
+    }
+    return false;
+  };
+  if (!window.__ccpayShouldRunCheckoutAutomation()) {
+    return;
+  }
+"""
+
+
+def _checkout_gm_xmlhttp_request_shim_script() -> str:
+    """Return the page-side GM_xmlhttpRequest shim used by the uploaded userscript."""
+    return """
+(() => {
+__CHECKOUT_DOCUMENT_GUARD__
+  window.GM_xmlhttpRequest = function (opts) {
+    const payload = {
+      method: opts && opts.method,
+      url: opts && opts.url,
+      headers: opts && opts.headers,
+      data: opts && opts.data
+    };
+    const bridge = globalThis.__ccpay_gm_xmlhttpRequest ||
+      window.__ccpay_gm_xmlhttpRequest ||
+      globalThis.__ccpay_gm_xmlhttpRequestBinding ||
+      window.__ccpay_gm_xmlhttpRequestBinding;
+    const fail = (err) => {
+      const statusText = String(err && err.message || err || 'GM_xmlhttpRequest bridge missing');
+      console.warn('[ccpay userscript] GM_xmlhttpRequest bridge missing ' + statusText);
+      if (opts && opts.onerror) {
+        opts.onerror({ statusText });
+      }
+    };
+    if (typeof bridge !== 'function') {
+      fail(new Error('GM_xmlhttpRequest bridge missing'));
+      return;
+    }
+    try {
+      Promise.resolve(bridge(payload))
+      .then((resp) => opts && opts.onload && opts.onload(resp))
+        .catch(fail);
+    } catch (err) {
+      fail(err);
+    }
+  };
+  window.__ccpayGmXmlhttpRequestReady = true;
+  console.info('[ccpay userscript] GM_xmlhttpRequest shim ready');
+})();
+""".replace("__CHECKOUT_DOCUMENT_GUARD__", _checkout_userscript_document_guard())
+
+
+def _install_checkout_userscript(ctx, cfg: dict) -> dict | None:
+    """Install the uploaded checkout automation script into every Camoufox document."""
+    raw_browser_cfg = cfg.get("paypal_browser") if isinstance(cfg.get("paypal_browser"), dict) else {}
+    runtime_config = _checkout_userscript_runtime_config(cfg, advance_pool=True)
+    browser_cfg = dict(raw_browser_cfg)
+    connect_hosts = list(browser_cfg.get("user_script_connect_hosts") or ["meiguodizhi.com", "www.meiguodizhi.com"])
+    connect_hosts.extend(runtime_config.get("connect_hosts") or [])
+    browser_cfg["user_script_connect_hosts"] = sorted({str(host or "").strip().lower() for host in connect_hosts if str(host or "").strip()})
+    script_path, script_body = _load_checkout_userscript(cfg, browser_cfg)
+    if not script_body:
+        return None
+
+    def _gm_request(payload):
+        return _gm_xmlhttp_request_for_checkout(browser_cfg, payload)
+
+    def _fetch_checkout_sms_code(payload):
+        """Fetch configured SMS URLs through Python so the page does not hit CORS."""
+        url = str((payload or {}).get("url") or "").strip()
+        if not url:
+            return {"ok": False, "code": "", "error": "missing url"}
+        ignored_codes = {
+            str(code).strip()
+            for code in ((payload or {}).get("ignored_codes") or (payload or {}).get("ignoredCodes") or [])
+            if re.fullmatch(r"\d{6}", str(code).strip())
+        }
+        try:
+            resp = _gm_xmlhttp_request_for_checkout(browser_cfg, {"method": "GET", "url": url})
+            code = _extract_checkout_sms_code(resp.get("responseText", ""), ignored_codes=ignored_codes)
+            return {"ok": bool(code), "code": code, "status": resp.get("status"), "text": resp.get("responseText", "")[:500]}
+        except Exception as e:
+            return {"ok": False, "code": "", "error": str(e)[:300]}
+
+    dom_stable_ms = _checkout_browser_int(browser_cfg, "user_script_dom_stable_ms", 1200, 100, 10000)
+    max_wait_ms = _checkout_browser_int(browser_cfg, "user_script_max_wait_ms", 30000, dom_stable_ms, 120000)
+    start_delay_ms = _checkout_browser_int(browser_cfg, "user_script_start_delay_ms", 1500, 0, 60000)
+    load_wait_ms = _checkout_browser_int(browser_cfg, "user_script_load_wait_ms", 15000, 0, 120000)
+    script_body = _adapt_checkout_userscript_for_wrapper(script_body)
+    script_body = _adapt_checkout_userscript_runtime_values(script_body, runtime_config)
+    indented_script = "\n".join(f"      {line}" for line in script_body.splitlines())
+    runtime_json = json.dumps(runtime_config, ensure_ascii=True, separators=(",", ":"))
+
+    # The uploaded script expects Tampermonkey's GM_xmlhttpRequest; expose a
+    # narrow Python-backed shim before injecting the script on each navigation.
+    ctx.expose_function("__ccpay_gm_xmlhttpRequest", _gm_request)
+    ctx.expose_function("__ccpayFetchCheckoutSmsCode", _fetch_checkout_sms_code)
+    expose_binding = getattr(ctx, "expose_binding", None)
+    if callable(expose_binding):
+        expose_binding("__ccpay_gm_xmlhttpRequestBinding", lambda _source, payload: _gm_request(payload))
+        expose_binding("__ccpayFetchCheckoutSmsCodeBinding", lambda _source, payload: _fetch_checkout_sms_code(payload))
+    gm_shim_script = _checkout_gm_xmlhttp_request_shim_script()
+    ctx.add_init_script(gm_shim_script)
+    wrapped_script = """
+(() => {
+__CHECKOUT_DOCUMENT_GUARD__
+  window.__ccpayUserScriptWrapperLoadedAt = Date.now();
+  const domStableMs = __DOM_STABLE_MS__;
+  const maxWaitMs = __MAX_WAIT_MS__;
+  const startDelayMs = __START_DELAY_MS__;
+  const loadWaitMs = __LOAD_WAIT_MS__;
+  const checkoutConfig = __CHECKOUT_CONFIG__;
+  window.__ccpayCheckoutConfig = checkoutConfig;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const nextFrame = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  const frameDetails = () => `top=${window.top === window} host=${location.host} ready=${document.readyState} href=${location.href}`;
+  const isHostedCheckoutTopFrame = () => window.top === window && (
+    location.host.includes('pay.openai.com') || location.host.includes('checkout.stripe.com')
+  );
+  const isPayPalTopFrame = () => window.top === window && location.host.includes('paypal.com');
+  const visibleText = (el) => {
+    if (!el) {
+      return '';
+    }
+    return [
+      el.getAttribute && el.getAttribute('aria-label'),
+      el.textContent,
+      el.value
+    ].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();
+  };
+  const nearbyText = (el) => {
+    const box = el && (el.closest('label') || el.parentElement);
+    return visibleText(box);
+  };
+  const controlText = (el) => {
+    if (!el) {
+      return '';
+    }
+    const cssEscape = (value) => window.CSS && CSS.escape
+      ? CSS.escape(value)
+      : String(value).replace(/["\\\\]/g, '\\\\$&');
+    const label = el.id ? document.querySelector(`label[for="${cssEscape(el.id)}"]`) : null;
+    return [
+      el.id,
+      el.name,
+      el.autocomplete,
+      el.placeholder,
+      el.getAttribute && el.getAttribute('aria-label'),
+      el.getAttribute && el.getAttribute('data-testid'),
+      label && label.textContent,
+      visibleText(el)
+    ].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();
+  };
+  const fireFieldEvents = (el) => {
+    for (const eventName of ['input', 'change', 'blur']) {
+      el.dispatchEvent(new Event(eventName, { bubbles: true }));
+    }
+  };
+  const setFieldValue = (el, value) => {
+    if (!el || value === undefined || value === null) {
+      return false;
+    }
+    const nextValue = String(value);
+    if (String(el.value || '') === nextValue) {
+      return true;
+    }
+    const proto = el instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : (el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype);
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value') &&
+      Object.getOwnPropertyDescriptor(proto, 'value').set;
+    if (setter) {
+      setter.call(el, nextValue);
+    } else {
+      el.value = nextValue;
+    }
+    fireFieldEvents(el);
+    return true;
+  };
+  const setSelectByTextOrValue = (el, value) => {
+    if (!el || value === undefined || value === null) {
+      return false;
+    }
+    if (!(el instanceof HTMLSelectElement)) {
+      return setFieldValue(el, value);
+    }
+    const desired = String(value || '').trim().toLowerCase();
+    if (!desired) {
+      return false;
+    }
+    const option = Array.from(el.options || []).find((item) => {
+      return String(item.value || '').trim().toLowerCase() === desired ||
+        String(item.textContent || '').trim().toLowerCase() === desired ||
+        String(item.textContent || '').trim().toLowerCase().includes(desired);
+    });
+    if (!option) {
+      return false;
+    }
+    if (el.value === option.value) {
+      return true;
+    }
+    el.value = option.value;
+    fireFieldEvents(el);
+    return true;
+  };
+  const bodyText = () => document.body ? (document.body.innerText || document.body.textContent || '') : '';
+  const isVisible = (el) => {
+    if (!el) {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    const style = window.getComputedStyle(el);
+    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+  };
+  const hasControlMatching = (selector, patterns) => {
+    return Array.from(document.querySelectorAll(selector)).some((el) => {
+      if (!isVisible(el)) {
+        return false;
+      }
+      const text = [controlText(el), nearbyText(el)].join(' ');
+      return patterns.some((pattern) => pattern.test(text));
+    });
+  };
+  const findControlMatching = (selector, patterns) => {
+    return Array.from(document.querySelectorAll(selector)).find((el) => {
+      if (!isVisible(el)) {
+        return false;
+      }
+      const text = [controlText(el), nearbyText(el)].join(' ');
+      return patterns.some((pattern) => pattern.test(text));
+    }) || null;
+  };
+  const findFieldByLegacyIdOrPatterns = (legacyId, selector, patterns) => {
+    const byId = document.getElementById(legacyId);
+    if (byId && isVisible(byId)) {
+      return byId;
+    }
+    return findControlMatching(selector, patterns);
+  };
+  const paypalHasCheckoutControls = () => {
+    return hasControlMatching('input, select, textarea', [
+      /card\\s*number|cc-number|cardNumber|credit\\s*card/i,
+      /security\\s*code|cvv|cvc|cc-csc/i,
+      /expiration|expiry|exp\\s*date|cc-exp/i,
+      /billing|address\\s*line|postal|zip|city|state|province/i,
+      /first\\s*name|last\\s*name|given-name|family-name/i
+    ]) || /card number|security code|billing address|create your paypal account|debit or credit card/i.test(bodyText());
+  };
+  window.__ccpayIsPaypalCheckoutPage = (path = location.pathname) => {
+    if (!location.host.includes('paypal.com')) {
+      return false;
+    }
+    if (paypalHasCheckoutControls()) {
+      return true;
+    }
+    return /checkoutweb|webapps\\/hermes|smart\\/checkout|payment/i.test(path);
+  };
+  window.__ccpayIsPaypalLoginPage = (path = location.pathname) => {
+    if (!location.host.includes('paypal.com') || paypalHasCheckoutControls()) {
+      return false;
+    }
+    const hasLoginInput = hasControlMatching('input', [
+      /^email$|login_email|email|mobile|phone|telephone/i
+    ]);
+    return path === '/pay' || /signin|login|authflow|checkoutnow|checkoutweb\\/login/i.test(path) || hasLoginInput;
+  };
+  const hasPayPalReadySignal = () => {
+    if (!document.body || !isPayPalTopFrame()) {
+      return false;
+    }
+    const text = bodyText();
+    return window.__ccpayIsPaypalLoginPage() ||
+      window.__ccpayIsPaypalCheckoutPage() ||
+      /Create an Account|Pay with debit or credit card|Email or mobile number|Billing address/i.test(text);
+  };
+  const hasCheckoutReadySignal = () => {
+    if (!document.body) {
+      return false;
+    }
+    if (document.querySelector('[data-testid="paypal-accordion-item-button"], .paypal-accordion-item button, button[data-testid="hosted-payment-submit-button"], button[data-testid="submit-button"], #termsOfServiceConsentCheckbox')) {
+      return true;
+    }
+    return /Payment method|Pay with PayPal|Contact information|Subscribe/i.test(document.body.innerText || '');
+  };
+  const waitForLoadComplete = (maxMs) => new Promise((resolve) => {
+    let settled = false;
+    let timer;
+    const finish = (reason) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve(reason);
+    };
+    if (document.readyState === 'complete') {
+      finish('load-complete');
+      return;
+    }
+    window.addEventListener('load', () => finish('load-complete'), { once: true });
+    if (maxMs > 0) {
+      timer = setTimeout(() => finish('load-wait-timeout'), maxMs);
+    }
+  });
+  const waitForDomStable = (stableMs, maxMs) => new Promise((resolve) => {
+    let settled = false;
+    let stableTimer;
+    let maxTimer;
+    let observer;
+    const finish = (reason) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(stableTimer);
+      clearTimeout(maxTimer);
+      if (observer) {
+        observer.disconnect();
+      }
+      resolve(reason);
+    };
+    const bump = () => {
+      if (settled) {
+        return;
+      }
+      clearTimeout(stableTimer);
+      stableTimer = setTimeout(() => finish('stable'), stableMs);
+    };
+    if (document.documentElement && typeof MutationObserver === 'function') {
+      observer = new MutationObserver(bump);
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+    }
+    bump();
+    maxTimer = setTimeout(() => finish('max-wait'), maxMs);
+  });
+  const waitForCheckoutReady = (maxMs) => new Promise((resolve) => {
+    let settled = false;
+    let maxTimer;
+    let observer;
+    const finish = (reason) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(maxTimer);
+      if (observer) {
+        observer.disconnect();
+      }
+      resolve(reason);
+    };
+    const check = () => {
+      if (hasCheckoutReadySignal()) {
+        finish('checkout-ready');
+      }
+    };
+    if (hasCheckoutReadySignal()) {
+      finish('checkout-ready');
+      return;
+    }
+    if (document.documentElement && typeof MutationObserver === 'function') {
+      observer = new MutationObserver(check);
+      observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    }
+    maxTimer = setTimeout(() => finish('checkout-ready-max-wait'), maxMs);
+  });
+  const waitForPayPalReady = (maxMs) => new Promise((resolve) => {
+    let settled = false;
+    let maxTimer;
+    let observer;
+    const finish = (reason) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(maxTimer);
+      if (observer) {
+        observer.disconnect();
+      }
+      resolve(reason);
+    };
+    const check = () => {
+      if (hasPayPalReadySignal()) {
+        finish('paypal-ready');
+      }
+    };
+    if (hasPayPalReadySignal()) {
+      finish('paypal-ready');
+      return;
+    }
+    if (document.documentElement && typeof MutationObserver === 'function') {
+      observer = new MutationObserver(check);
+      observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    }
+    maxTimer = setTimeout(() => finish('paypal-ready-max-wait'), Math.min(maxMs, 10000));
+  });
+	  const assignLegacyId = (legacyId, selector, patterns) => {
+	    if (document.getElementById(legacyId)) {
+	      return true;
+	    }
+	    const controls = Array.from(document.querySelectorAll(selector))
+	      .filter((el) => isVisible(el) && (!el.id || !document.getElementById(legacyId)));
+	    const control = controls.find((el) => {
+	      const text = [controlText(el), nearbyText(el)].join(' ');
+	      return patterns.some((pattern) => pattern.test(text));
+	    });
+	    if (!control) {
+	      return false;
+    }
+    control.id = legacyId;
+	    console.info('[ccpay userscript] compatibility field ' + legacyId + ' <- ' + controlText(control).slice(0, 120));
+	    return true;
+	  };
+	  const shouldManagePayPalCountry = () => {
+	    return isPayPalTopFrame() && paypalHasCheckoutControls();
+	  };
+	  const setNativeCountryToUs = () => {
+	    const countrySelect = Array.from(document.querySelectorAll('select')).find((select) => {
+	      return Array.from(select.options || []).some((option) => {
+	        return option.value === 'US' || /United States/i.test(option.textContent || '');
+      });
+    });
+    if (!countrySelect) {
+      return false;
+    }
+    const option = Array.from(countrySelect.options || []).find((item) => {
+      return item.value === 'US' || /United States/i.test(item.textContent || '');
+    });
+    if (!option || countrySelect.value === option.value) {
+      return true;
+    }
+    countrySelect.value = option.value;
+    fireFieldEvents(countrySelect);
+    console.info('[ccpay userscript] compatibility country -> United States');
+	    return true;
+	  };
+	  const clickCustomCountryUs = () => {
+	    if (window.__ccpayCountryUnitedStatesDone || window.__ccpayCountryUnitedStatesBusy) {
+	      return false;
+	    }
+    const textNow = document.body && document.body.innerText || '';
+    if (/United States/i.test(textNow) && !/Bulgaria/i.test(textNow)) {
+      window.__ccpayCountryUnitedStatesDone = true;
+      return true;
+    }
+    const countryControl = Array.from(document.querySelectorAll('button, [role="combobox"], [aria-haspopup="listbox"]'))
+      .find((el) => {
+        const text = [controlText(el), nearbyText(el)].join(' ');
+        return /(country|region|billing address|Bulgaria)/i.test(text) && !/PayPal|Card|Pay and subscribe/i.test(text);
+      });
+    if (!countryControl) {
+      return false;
+    }
+    window.__ccpayCountryUnitedStatesBusy = true;
+    countryControl.click();
+    setTimeout(() => {
+      const option = Array.from(document.querySelectorAll('[role="option"], li, button, div, span'))
+        .find((el) => /United States/i.test(visibleText(el)) || el.getAttribute && el.getAttribute('data-value') === 'US');
+      if (option) {
+        option.click();
+        window.__ccpayCountryUnitedStatesDone = true;
+        console.info('[ccpay userscript] compatibility custom country -> United States');
+      }
+      window.__ccpayCountryUnitedStatesBusy = false;
+    }, 350);
+    return true;
+  };
+  const prepareLegacyBillingFields = () => {
+    assignLegacyId('billingAddressLine1', 'input, textarea', [
+      /address\\s*line\\s*1/i,
+      /address-line1/i,
+      /line1/i
+    ]);
+    assignLegacyId('billingLocality', 'input, textarea', [
+      /\\bcity\\b/i,
+      /locality/i,
+      /address-level2/i
+    ]);
+    assignLegacyId('billingPostalCode', 'input, textarea', [
+      /postal/i,
+      /zip/i,
+      /postal-code/i
+    ]);
+    assignLegacyId('billingAdministrativeArea', 'select, input', [
+      /\\bstate\\b/i,
+      /province/i,
+      /administrative/i,
+      /address-level1/i
+    ]);
+  };
+  const hostedBillingAddress = () => {
+    const raw = checkoutConfig && checkoutConfig.billing_address && typeof checkoutConfig.billing_address === 'object'
+      ? checkoutConfig.billing_address
+      : {};
+    return {
+      country: String(raw.country || 'US'),
+      line1: String(raw.line1 || '101 Mission St'),
+      city: String(raw.city || 'San Francisco'),
+      state: String(raw.state || 'CA'),
+      postal_code: String(raw.postal_code || raw.zip || '94105').replace(/[^0-9A-Za-z-]/g, '').slice(0, 10)
+    };
+  };
+  const hostedBillingHasZipError = () => {
+    return isHostedCheckoutTopFrame() && /Invalid ZIP code|Invalid postal code/i.test(bodyText());
+  };
+  const clickHostedManualAddressLink = () => {
+    if (!isHostedCheckoutTopFrame()) {
+      return false;
+    }
+    const now = Date.now();
+    if (window.__ccpayHostedManualAddressClickedAt && now - window.__ccpayHostedManualAddressClickedAt < 1500) {
+      return false;
+    }
+    const link = Array.from(document.querySelectorAll('a, button, [role="button"], span, div'))
+      .find((el) => isVisible(el) && /Enter address manually|Manually enter address|address manually/i.test(visibleText(el)));
+    if (!link) {
+      return false;
+    }
+    window.__ccpayHostedManualAddressClickedAt = now;
+    link.click();
+    console.info('[ccpay userscript] hosted billing manual address clicked');
+    return true;
+  };
+  const fillHostedBillingAddress = (reason = 'hosted-billing', force = false) => {
+    if (!isHostedCheckoutTopFrame()) {
+      return false;
+    }
+    setNativeCountryToUs() || clickCustomCountryUs();
+    prepareLegacyBillingFields();
+    const addr = hostedBillingAddress();
+    const line1 = findFieldByLegacyIdOrPatterns('billingAddressLine1', 'input, textarea', [
+      /address\\s*line\\s*1/i,
+      /street\\s*address/i,
+      /address-line1/i,
+      /line1/i
+    ]);
+    const city = findFieldByLegacyIdOrPatterns('billingLocality', 'input, textarea', [
+      /\\bcity\\b/i,
+      /locality/i,
+      /address-level2/i
+    ]);
+    const postal = findFieldByLegacyIdOrPatterns('billingPostalCode', 'input, textarea', [
+      /postal/i,
+      /zip/i,
+      /postal-code/i
+    ]);
+    const state = document.getElementById('billingAdministrativeArea') ||
+      findControlMatching('select, input', [/\\bstate\\b/i, /province/i, /administrative/i, /address-level1/i]);
+    if (!line1 || !city || !postal) {
+      clickHostedManualAddressLink();
+      return false;
+    }
+    const desiredZip = addr.postal_code.slice(0, 5);
+    const needsFill = force ||
+      hostedBillingHasZipError() ||
+      String(line1.value || '').trim() !== addr.line1 ||
+      String(city.value || '').trim() !== addr.city ||
+      String(postal.value || '').trim().slice(0, 5) !== desiredZip ||
+      (state && !(state instanceof HTMLSelectElement) && String(state.value || '').trim().toUpperCase() !== addr.state.toUpperCase());
+    if (!needsFill) {
+      return false;
+    }
+    // Hosted checkout's autocomplete mode can retain an invalid ZIP; manual fields are deterministic.
+    setFieldValue(line1, '');
+    setFieldValue(city, '');
+    setFieldValue(postal, '');
+    setFieldValue(line1, addr.line1);
+    setFieldValue(city, addr.city);
+    setFieldValue(postal, desiredZip);
+    if (state) {
+      setSelectByTextOrValue(state, addr.state);
+    }
+    window.__ccpayHostedBillingFilledAt = Date.now();
+    console.info('[ccpay userscript] hosted billing address filled reason=' + reason + ' zip=' + desiredZip);
+    return true;
+  };
+	  const preparePayPalCompatibility = () => {
+	    if (!isPayPalTopFrame()) {
+	      return;
+	    }
+    // PayPal changes field ids between /checkoutnow, /webapps/hermes, and SPA steps;
+    // keep the uploaded script's legacy ids pointing at the currently visible controls.
+    assignLegacyId('email', 'input', [/^email$/i, /login_email/i, /email/i, /mobile|phone/i]);
+    assignLegacyId('phone', 'input', [/phone/i, /mobile/i, /tel/i]);
+    assignLegacyId('cardNumber', 'input', [/card\\s*number/i, /cardnumber/i, /cc-number/i, /credit\\s*card/i]);
+    assignLegacyId('cardExpiry', 'input', [/expiry/i, /expiration/i, /exp\\s*date/i, /cc-exp/i]);
+    assignLegacyId('cardCvv', 'input', [/cvv/i, /cvc/i, /security\\s*code/i, /cc-csc/i]);
+    assignLegacyId('password', 'input[type="password"], input', [/password/i]);
+    assignLegacyId('firstName', 'input', [/first\\s*name/i, /given-name/i, /given_name/i]);
+    assignLegacyId('lastName', 'input', [/last\\s*name/i, /family-name/i, /family_name/i, /surname/i]);
+    assignLegacyId('billingLine1', 'input, textarea', [/billing.*line\\s*1/i, /address\\s*line\\s*1/i, /address-line1/i, /street\\s*address/i, /line1/i]);
+    assignLegacyId('billingCity', 'input', [/billing.*city/i, /\\bcity\\b/i, /locality/i, /address-level2/i]);
+    assignLegacyId('billingPostalCode', 'input', [/postal/i, /zip/i, /postal-code/i]);
+    assignLegacyId('billingState', 'select, input', [/\\bstate\\b/i, /province/i, /administrative/i, /address-level1/i]);
+	    assignLegacyId('country', 'select', [/country/i, /region/i]);
+	    if (shouldManagePayPalCountry()) {
+	      setNativeCountryToUs() || clickCustomCountryUs();
+	    }
+	  };
+  const activeCheckoutSms = () => {
+    const pool = Array.isArray(checkoutConfig.sms_pool) ? checkoutConfig.sms_pool : [];
+    if (!pool.length) {
+      return null;
+    }
+    const index = Number.isFinite(Number(checkoutConfig.sms_index)) ? Number(checkoutConfig.sms_index) : 0;
+    return pool[((index % pool.length) + pool.length) % pool.length];
+  };
+  const activeCheckoutCard = () => {
+    const cards = Array.isArray(checkoutConfig.cards) ? checkoutConfig.cards : [];
+    if (!cards.length) {
+      return null;
+    }
+    const index = Number.isFinite(Number(checkoutConfig.card_index)) ? Number(checkoutConfig.card_index) : 0;
+    return cards[((index % cards.length) + cards.length) % cards.length];
+  };
+  const applyCheckoutRuntimeToUploadedConfig = (reason = 'runtime') => {
+    try {
+      if (typeof CONFIG === 'undefined' || !CONFIG || typeof CONFIG !== 'object') {
+        return false;
+      }
+      const sms = activeCheckoutSms();
+      const card = activeCheckoutCard();
+      // Uploaded helper scripts may carry stale hardcoded CONFIG values; keep
+      // them aligned with the UI/runtime pool before their delayed fill runs.
+      CONFIG.phone = sms && sms.paypal_phone ? String(sms.paypal_phone) : '';
+      CONFIG.cardNumber = card && card.number ? String(card.number) : '';
+      CONFIG.cardExpiry = card && card.expiry ? String(card.expiry) : '';
+      CONFIG.cardCvv = card && card.cvv ? String(card.cvv) : '';
+      const last4 = CONFIG.cardNumber ? CONFIG.cardNumber.slice(-4) : 'none';
+      console.info('[ccpay userscript] uploaded CONFIG patched reason=' + reason + ' cardLast4=' + last4);
+      return true;
+    } catch (err) {
+      console.warn('[ccpay userscript] uploaded CONFIG patch failed', err);
+      return false;
+    }
+  };
+  const splitFullName = (name) => {
+    const parts = String(name || '').trim().split(/\\s+/).filter(Boolean);
+    if (!parts.length) {
+      return ['', ''];
+    }
+    if (parts.length === 1) {
+      return [parts[0], parts[0]];
+    }
+    return [parts[0], parts.slice(1).join(' ')];
+  };
+  const fillPayPalFromCheckoutConfig = (reason = 'compat') => {
+    if (!isPayPalTopFrame()) {
+      return false;
+    }
+    if (window.__ccpayCheckoutConfigFillDoneAt) {
+      return false;
+    }
+    let filled = false;
+    const sms = activeCheckoutSms();
+    if (sms && sms.paypal_phone) {
+      const phoneField = findFieldByLegacyIdOrPatterns('phone', 'input', [
+        /phone/i,
+        /mobile/i,
+        /telephone/i,
+        /\\btel\\b/i
+      ]);
+      if (phoneField) {
+        filled = setFieldValue(phoneField, sms.paypal_phone) || filled;
+      }
+    }
+    const card = activeCheckoutCard();
+    if (card) {
+      const cardNumber = findFieldByLegacyIdOrPatterns('cardNumber', 'input', [
+        /card\\s*number/i,
+        /cardnumber/i,
+        /cc-number/i,
+        /credit\\s*card/i
+      ]);
+      const cardExpiry = findFieldByLegacyIdOrPatterns('cardExpiry', 'input', [
+        /expiry/i,
+        /expiration/i,
+        /exp\\s*date/i,
+        /cc-exp/i
+      ]);
+      const cardCvv = findFieldByLegacyIdOrPatterns('cardCvv', 'input', [
+        /cvv/i,
+        /cvc/i,
+        /security\\s*code/i,
+        /cc-csc/i
+      ]);
+      filled = setFieldValue(cardNumber, card.number || '') || filled;
+      filled = setFieldValue(cardExpiry, card.expiry || '') || filled;
+      filled = setFieldValue(cardCvv, card.cvv || '') || filled;
+      const [firstName, lastName] = splitFullName(card.name);
+      const firstField = findFieldByLegacyIdOrPatterns('firstName', 'input', [/first\\s*name/i, /given-name/i, /given_name/i]);
+      const lastField = findFieldByLegacyIdOrPatterns('lastName', 'input', [/last\\s*name/i, /family-name/i, /family_name/i, /surname/i]);
+      const fullNameField = findControlMatching('input', [/cardholder/i, /name\\s*on\\s*card/i, /full\\s*name/i]);
+      if (fullNameField && card.name) {
+        filled = setFieldValue(fullNameField, card.name) || filled;
+      }
+      filled = setFieldValue(firstField, firstName) || filled;
+      filled = setFieldValue(lastField, lastName) || filled;
+      const addressField = findFieldByLegacyIdOrPatterns('billingLine1', 'input, textarea', [
+        /billing.*line\\s*1/i,
+        /address\\s*line\\s*1/i,
+        /street\\s*address/i,
+        /address-line1/i,
+        /line1/i
+      ]);
+      filled = setFieldValue(addressField, card.address || '') || filled;
+    }
+    if (filled) {
+      window.__ccpayCheckoutConfigFillAt = Date.now();
+      window.__ccpayCheckoutConfigFillDoneAt = window.__ccpayCheckoutConfigFillDoneAt || Date.now();
+      console.info('[ccpay userscript] checkout config filled once reason=' + reason);
+    }
+    return filled;
+  };
+  const checkoutSmsCodeInputs = () => {
+    const inputs = Array.from(document.querySelectorAll('#ci-ciBasic-0, #ci-ciBasic-1, #ci-ciBasic-2, #ci-ciBasic-3, #ci-ciBasic-4, #ci-ciBasic-5, input[name="ciBasic-0"], input[name="ciBasic-1"], input[name="ciBasic-2"], input[name="ciBasic-3"], input[name="ciBasic-4"], input[name="ciBasic-5"], input[name^="ciBasic-"], input[id^="ci-ciBasic-"]'))
+      .filter((el) => isVisible(el));
+    return inputs.sort((a, b) => {
+      const ax = Number((a.name || a.id || '').match(/(\\d+)/)?.[1] || 0);
+      const bx = Number((b.name || b.id || '').match(/(\\d+)/)?.[1] || 0);
+      return ax - bx;
+    }).slice(0, 6);
+  };
+  const checkoutSmsIgnoredCodes = () => {
+    window.__ccpayCheckoutSmsIgnoredCodes = window.__ccpayCheckoutSmsIgnoredCodes || [];
+    return window.__ccpayCheckoutSmsIgnoredCodes;
+  };
+  const currentCheckoutSmsCode = () => checkoutSmsCodeInputs().map((el) => String(el.value || '').trim()).join('');
+  const rememberRejectedCheckoutSmsCode = () => {
+    const currentCode = currentCheckoutSmsCode();
+    const code = /^\\d{6}$/.test(currentCode) ? currentCode : String(window.__ccpayCheckoutSmsLastCode || '');
+    if (!/^\\d{6}$/.test(code)) {
+      return '';
+    }
+    const ignoredCodes = checkoutSmsIgnoredCodes();
+    if (!ignoredCodes.includes(code)) {
+      ignoredCodes.push(code);
+    }
+    if (ignoredCodes.length > 8) {
+      ignoredCodes.splice(0, ignoredCodes.length - 8);
+    }
+    return code;
+  };
+  const clearCheckoutSmsCodeInputs = () => {
+    checkoutSmsCodeInputs().forEach((el) => setFieldValue(el, ''));
+  };
+  const firstAllowedCheckoutSmsCode = (text, ignoredCodes = []) => {
+    const ignored = new Set((ignoredCodes || []).map((code) => String(code)));
+    for (const match of String(text || '').matchAll(/(?<!\\d)(\\d{6})(?!\\d)/g)) {
+      if (!ignored.has(match[1])) {
+        return match[1];
+      }
+    }
+    return '';
+  };
+  const fetchCheckoutSmsCode = async (sms, ignoredCodes = []) => {
+    const ignored = (ignoredCodes || []).map((code) => String(code)).filter((code) => /^\\d{6}$/.test(code));
+    const bridge = globalThis.__ccpayFetchCheckoutSmsCode ||
+      window.__ccpayFetchCheckoutSmsCode ||
+      globalThis.__ccpayFetchCheckoutSmsCodeBinding ||
+      window.__ccpayFetchCheckoutSmsCodeBinding;
+    if (typeof bridge === 'function') {
+      const resp = await Promise.resolve(bridge({ url: sms.url, ignored_codes: ignored }));
+      const code = resp && resp.code ? String(resp.code) : '';
+      if (/^\\d{6}$/.test(code) && !ignored.includes(code)) {
+        return code;
+      }
+      const text = resp && (resp.text || resp.responseText || resp.error) || '';
+      return firstAllowedCheckoutSmsCode(text, ignored);
+    }
+    return new Promise((resolve) => {
+      if (typeof window.GM_xmlhttpRequest !== 'function') {
+        resolve('');
+        return;
+      }
+      window.GM_xmlhttpRequest({
+        method: 'GET',
+        url: sms.url,
+        onload: (resp) => {
+          resolve(firstAllowedCheckoutSmsCode(resp && resp.responseText || '', ignored));
+        },
+        onerror: () => resolve('')
+      });
+    });
+  };
+  const fillCheckoutSmsCode = async (reason = 'auto', force = false) => {
+    if (!isPayPalTopFrame() || window.__ccpayCheckoutSmsFetchBusy || (!force && window.__ccpayCheckoutSmsFilledAt)) {
+      return false;
+    }
+    const inputs = checkoutSmsCodeInputs();
+    if (inputs.length !== 6) {
+      return false;
+    }
+    const sms = activeCheckoutSms();
+    if (!sms || !sms.url) {
+      return false;
+    }
+    window.__ccpayCheckoutSmsFetchBusy = true;
+    try {
+      const code = await fetchCheckoutSmsCode(sms, checkoutSmsIgnoredCodes());
+      if (!/^\\d{6}$/.test(code)) {
+        console.info('[ccpay userscript] checkout sms code not ready');
+        return false;
+      }
+      code.split('').forEach((digit, index) => setFieldValue(inputs[index], digit));
+      window.__ccpayCheckoutSmsFilledAt = Date.now();
+      window.__ccpayCheckoutSmsLastCode = code;
+      console.info('[ccpay userscript] checkout sms code filled reason=' + reason);
+      return true;
+    } catch (err) {
+      console.warn('[ccpay userscript] checkout sms fetch failed', err);
+      return false;
+    } finally {
+      window.__ccpayCheckoutSmsFetchBusy = false;
+    }
+  };
+  const payPalOtpRejected = () => {
+    return isPayPalTopFrame() && /Check the code and try again\\.?/i.test(bodyText());
+  };
+  const clickPayPalOtpResend = (reason = 'otp-rejected') => {
+    if (!isPayPalTopFrame() || !payPalOtpRejected() || window.__ccpayCheckoutSmsResendBusy) {
+      return false;
+    }
+    const now = Date.now();
+    if (window.__ccpayCheckoutSmsLastResendAt && now - window.__ccpayCheckoutSmsLastResendAt < 6500) {
+      return false;
+    }
+    const candidates = [
+      document.querySelector('button[data-testid="resend-link"]'),
+      ...Array.from(document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]'))
+        .filter((el) => /^Resend$/i.test(visibleText(el)))
+    ].filter((el, index, items) => el && items.indexOf(el) === index);
+    const button = candidates.find((el) => isVisible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+    if (!button) {
+      return false;
+    }
+    const rejectedCode = rememberRejectedCheckoutSmsCode();
+    clearCheckoutSmsCodeInputs();
+    window.__ccpayCheckoutSmsFilledAt = 0;
+    window.__ccpayCheckoutSmsResendBusy = true;
+    window.__ccpayCheckoutSmsLastResendAt = now;
+    console.info('[ccpay userscript] checkout sms rejected; clicking resend reason=' + reason + ' rejected=' + rejectedCode);
+    button.click();
+    setTimeout(() => {
+      window.__ccpayCheckoutSmsResendBusy = false;
+      window.__ccpayCheckoutSmsFilledAt = 0;
+      fillCheckoutSmsCode('resend-after-rejected', true);
+    }, 5000);
+    return true;
+  };
+  const clickPayPalCreateAccount = (reason = 'paypal-login') => {
+    if (!isPayPalTopFrame() || !window.__ccpayIsPaypalLoginPage() || window.__ccpayCreateAccountClickedAt) {
+      return false;
+    }
+    const candidates = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]'))
+      .filter((el) => isVisible(el) && /Create\\s+an\\s+Account|Create\\s+account/i.test(visibleText(el)));
+    const button = candidates[candidates.length - 1];
+    if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') {
+      return false;
+    }
+    window.__ccpayCreateAccountClickedAt = Date.now();
+    console.info('[ccpay userscript] clicking PayPal Create an Account reason=' + reason + ' text=' + visibleText(button).slice(0, 120));
+    button.click();
+    return true;
+  };
+  const clickPayPalConsentButton = (reason = 'paypal-consent') => {
+    if (!isPayPalTopFrame() || window.__ccpayConsentClickedAt) {
+      return false;
+    }
+    const candidates = [
+      document.querySelector('#consentButton'),
+      document.querySelector('[data-testid="consentButton"]'),
+      ...Array.from(document.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"]'))
+        .filter((el) => /Agree\\s+and\\s+Continue/i.test(visibleText(el)))
+    ].filter((el, index, items) => el && items.indexOf(el) === index);
+    const button = candidates.find((el) => {
+      return isVisible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+    });
+    if (!button) {
+      return false;
+    }
+    window.__ccpayConsentClickedAt = Date.now();
+    console.info('[ccpay userscript] clicking PayPal Agree and Continue reason=' + reason + ' text=' + visibleText(button).slice(0, 120));
+    button.click();
+    return true;
+  };
+  const hostedCheckoutTermsCheckbox = () => {
+    return document.getElementById('termsOfServiceConsentCheckbox') ||
+      Array.from(document.querySelectorAll('input[type="checkbox"], [role="checkbox"]')).find((el) => {
+        const text = nearbyText(el);
+        return /(charged|terms|privacy|subscribe|cancel any time)/i.test(text) && !/save my information/i.test(text);
+      }) || null;
+  };
+  const hostedCheckoutTermsChecked = (terms) => {
+    if (!terms) {
+      return true;
+    }
+    if (terms.checked === true || terms.getAttribute('aria-checked') === 'true') {
+      return true;
+    }
+    return false;
+  };
+  const ensureHostedCheckoutTermsChecked = (reason = 'hosted-submit') => {
+    if (!isHostedCheckoutTopFrame()) {
+      return false;
+    }
+    const terms = hostedCheckoutTermsCheckbox();
+    if (!terms || hostedCheckoutTermsChecked(terms)) {
+      return true;
+    }
+    const target = terms.closest('label') || terms.parentElement || terms;
+    try {
+      target.click();
+      fireFieldEvents(terms);
+      console.info('[ccpay userscript] hosted terms checkbox clicked reason=' + reason);
+    } catch (err) {
+      console.warn('[ccpay userscript] hosted terms checkbox click failed', err);
+      return false;
+    }
+    return hostedCheckoutTermsChecked(terms);
+  };
+  const findHostedCheckoutSubmitButton = () => {
+    if (!isHostedCheckoutTopFrame()) {
+      return null;
+    }
+    const candidates = Array.from(document.querySelectorAll('button')).filter((el) => {
+      if (!isVisible(el)) {
+        return false;
+      }
+      const text = visibleText(el);
+      const testId = el.getAttribute('data-testid') || '';
+      const className = String(el.className || '');
+      if (/card-accordion-item-button|paypal-accordion-item-button/i.test(testId)) {
+        return false;
+      }
+      if (/PayPal|Pay with card|Pay with PayPal/i.test(text)) {
+        return false;
+      }
+      return testId === 'hosted-payment-submit-button' ||
+        testId === 'submit-button' ||
+        /SubmitButton--complete/.test(className) ||
+        /^(Pay and subscribe|Subscribe|Pay)(\\s*Processing)?$/i.test(text);
+    });
+    return candidates[candidates.length - 1] || null;
+  };
+  const hostedSubmitDisabled = (button) => {
+    if (!button) {
+      return true;
+    }
+    const className = String(button.className || '');
+    return Boolean(button.disabled) ||
+      button.getAttribute('aria-disabled') === 'true' ||
+      /disabled|SubmitButton--disabled/i.test(className);
+  };
+  const clickHostedCheckoutFinalSubmit = (reason = 'hosted-submit') => {
+    if (!isHostedCheckoutTopFrame()) {
+      return false;
+    }
+    const now = Date.now();
+    if (window.__ccpayHostedFinalSubmitClickedAt && now - window.__ccpayHostedFinalSubmitClickedAt < 8000) {
+      return true;
+    }
+    const repairedBilling = fillHostedBillingAddress(reason, hostedBillingHasZipError());
+    if (repairedBilling || hostedBillingHasZipError()) {
+      return false;
+    }
+    if (!ensureHostedCheckoutTermsChecked(reason)) {
+      return false;
+    }
+    const button = findHostedCheckoutSubmitButton();
+    if (!button || hostedSubmitDisabled(button)) {
+      return false;
+    }
+    try {
+      button.scrollIntoView({ block: 'center', inline: 'center' });
+    } catch (err) {}
+    window.__ccpayHostedFinalSubmitClickedAt = now;
+    const label = visibleText(button).slice(0, 120);
+    console.info('[ccpay userscript] hosted final submit clicked reason=' + reason + ' text=' + label);
+    try {
+      for (const eventName of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+        button.dispatchEvent(new MouseEvent(eventName, { bubbles: true, cancelable: true, view: window }));
+      }
+    } catch (err) {}
+    button.click();
+    return true;
+  };
+  const startHostedCheckoutFinalSubmitLoop = () => {
+    if (!isHostedCheckoutTopFrame() || window.__ccpayHostedFinalSubmitLoopStarted) {
+      return;
+    }
+    window.__ccpayHostedFinalSubmitLoopStarted = true;
+    const stopAt = Date.now() + 45000;
+    const tick = () => {
+      prepareCheckoutCompatibility();
+      clickHostedCheckoutFinalSubmit('hosted-final-loop');
+      if (Date.now() >= stopAt || !isHostedCheckoutTopFrame()) {
+        clearInterval(window.__ccpayHostedFinalSubmitLoopTimer);
+        window.__ccpayHostedFinalSubmitLoopTimer = null;
+      }
+    };
+    window.__ccpayHostedFinalSubmitLoopTimer = setInterval(tick, 750);
+    setTimeout(tick, 250);
+  };
+  const startCompatibilityLoop = () => {
+    if (!(isHostedCheckoutTopFrame() || isPayPalTopFrame()) || window.__ccpayCompatibilityLoopStarted) {
+      return;
+    }
+    window.__ccpayCompatibilityLoopStarted = true;
+    const stopAt = Date.now() + (isPayPalTopFrame() ? 120000 : 20000);
+    const tick = () => {
+      if (isHostedCheckoutTopFrame()) {
+        prepareCheckoutCompatibility();
+        startHostedCheckoutFinalSubmitLoop();
+      }
+      if (isPayPalTopFrame()) {
+        preparePayPalCompatibility();
+        fillPayPalFromCheckoutConfig();
+        clickPayPalOtpResend('compat-loop') || fillCheckoutSmsCode('compat-loop');
+        clickPayPalConsentButton('compat-loop');
+      }
+      if (Date.now() >= stopAt) {
+        clearInterval(window.__ccpayCompatibilityLoopTimer);
+        window.__ccpayCompatibilityLoopTimer = null;
+      }
+    };
+    window.__ccpayCompatibilityLoopTimer = setInterval(tick, 250);
+    tick();
+  };
+  const prepareCheckoutCompatibility = () => {
+    if (!isHostedCheckoutTopFrame()) {
+      return;
+    }
+    // The uploaded script knows older Stripe selectors; map the current visible controls to them.
+    if (!document.querySelector('[data-testid="paypal-accordion-item-button"], .paypal-accordion-item button')) {
+      const paypalControl = Array.from(document.querySelectorAll('button, [role="button"], label'))
+        .find((el) => /paypal/i.test(visibleText(el)));
+      if (paypalControl) {
+        paypalControl.setAttribute('data-testid', 'paypal-accordion-item-button');
+        console.info('[ccpay userscript] compatibility paypal control ' + visibleText(paypalControl).slice(0, 120));
+      }
+    }
+    if (!document.getElementById('termsOfServiceConsentCheckbox')) {
+      const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"], [role="checkbox"]'));
+      const termsCheckbox = checkboxes.find((el) => {
+        const text = nearbyText(el);
+        return /(charged|terms|privacy|subscribe|cancel any time)/i.test(text) && !/save my information/i.test(text);
+      }) || (checkboxes.length > 1 ? checkboxes[checkboxes.length - 1] : null);
+      if (termsCheckbox) {
+        termsCheckbox.id = 'termsOfServiceConsentCheckbox';
+        console.info('[ccpay userscript] compatibility terms checkbox ready');
+      }
+    }
+    setNativeCountryToUs() || clickCustomCountryUs();
+    prepareLegacyBillingFields();
+    fillHostedBillingAddress('hosted-compat', hostedBillingHasZipError());
+  };
+  const paypalAutomationSignature = () => {
+    const controls = Array.from(document.querySelectorAll('input, select, textarea, button'))
+      .filter(isVisible)
+      .slice(0, 30)
+      .map((el) => controlText(el))
+      .join('|')
+      .slice(0, 1200);
+    return [location.href, document.readyState, controls, bodyText().length].join('::');
+  };
+  const paypalStageKey = () => {
+    if (!isPayPalTopFrame()) {
+      return '';
+    }
+    if (checkoutSmsCodeInputs().length === 6) {
+      return 'paypal-otp';
+    }
+    if (window.__ccpayIsPaypalCheckoutPage()) {
+      return 'paypal-checkout';
+    }
+    if (window.__ccpayIsPaypalLoginPage()) {
+      return 'paypal-login';
+    }
+    return 'paypal-' + location.pathname;
+  };
+  const runCheckoutUserScript = (reason = 'initial') => {
+    const now = Date.now();
+    if (window.__ccpayUserScriptRunning || (window.__ccpayLastUserScriptRunAt && now - window.__ccpayLastUserScriptRunAt < 3500)) {
+      return;
+    }
+    try {
+      window.__ccpayUserScriptRunning = true;
+      window.__ccpayLastUserScriptRunAt = now;
+      startCompatibilityLoop();
+      if (isPayPalTopFrame() && checkoutSmsCodeInputs().length === 6) {
+        preparePayPalCompatibility();
+        clickPayPalOtpResend(reason) || fillCheckoutSmsCode(reason);
+        console.info('[ccpay userscript] skip uploaded script on paypal otp reason=' + reason);
+        return;
+      }
+      const payPalStage = paypalStageKey();
+      if (payPalStage) {
+        window.__ccpayPaypalUploadedRunKeys = window.__ccpayPaypalUploadedRunKeys || {};
+        if (window.__ccpayPaypalUploadedRunKeys[payPalStage]) {
+          console.info('[ccpay userscript] uploaded script already ran for paypal stage=' + payPalStage + ' reason=' + reason);
+          return;
+        }
+        window.__ccpayPaypalUploadedRunKeys[payPalStage] = now;
+      }
+      if (isPayPalTopFrame()) {
+        preparePayPalCompatibility();
+        fillPayPalFromCheckoutConfig();
+        clickPayPalOtpResend(reason) || fillCheckoutSmsCode(reason);
+        clickPayPalConsentButton(reason);
+        window.__ccpayLastPaypalAutomationSignature = paypalAutomationSignature();
+        console.info('[ccpay userscript] paypal run reason=' + reason + ' ' + frameDetails());
+        setTimeout(() => clickPayPalCreateAccount(reason), 2800);
+      }
+__USER_SCRIPT__
+      if (isPayPalTopFrame()) {
+        preparePayPalCompatibility();
+        applyCheckoutRuntimeToUploadedConfig('post-uploaded');
+        setTimeout(() => fillPayPalFromCheckoutConfig('post-uploaded-delayed'), 2500);
+        setTimeout(() => fillPayPalFromCheckoutConfig('post-uploaded-delayed'), 4500);
+        setTimeout(() => fillPayPalFromCheckoutConfig('post-uploaded-delayed'), 6500);
+        clickPayPalOtpResend('post-uploaded-delayed') || fillCheckoutSmsCode('post-uploaded-delayed');
+        setTimeout(() => clickPayPalConsentButton('post-uploaded-delayed'), 1200);
+      }
+    } catch (err) {
+      console.error('[ccpay userscript] failed', err);
+    } finally {
+      setTimeout(() => {
+        window.__ccpayUserScriptRunning = false;
+      }, 1000);
+    }
+  };
+  window.__ccpayInstallPaypalRerunWatcher = () => {
+    if (!isPayPalTopFrame() || window.__ccpayPaypalRerunWatcherStarted) {
+      return;
+    }
+    window.__ccpayPaypalRerunWatcherStarted = true;
+    let debounceTimer = null;
+    const schedule = (reason) => {
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        if (!isPayPalTopFrame()) {
+          return;
+        }
+        preparePayPalCompatibility();
+        const signature = paypalAutomationSignature();
+        if (signature === window.__ccpayLastPaypalAutomationSignature) {
+          return;
+        }
+        window.__ccpayLastPaypalAutomationSignature = signature;
+        console.info('[ccpay userscript] paypal rerun scheduled reason=' + reason + ' ' + frameDetails());
+        runCheckoutUserScript(reason);
+      }, 900);
+    };
+    const patchHistory = (name) => {
+      const original = history[name];
+      if (typeof original !== 'function') {
+        return;
+      }
+      history[name] = function () {
+        const result = original.apply(this, arguments);
+        schedule(name);
+        return result;
+      };
+    };
+    patchHistory('pushState');
+    patchHistory('replaceState');
+    window.addEventListener('popstate', () => schedule('popstate'));
+    if (document.documentElement && typeof MutationObserver === 'function') {
+      const observer = new MutationObserver(() => schedule('mutation'));
+      observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    }
+    window.__ccpayPaypalRerunInterval = setInterval(() => schedule('interval'), 2500);
+    console.info('[ccpay userscript] paypal rerun watcher ready ' + frameDetails());
+  };
+  (async () => {
+    // PayPal can keep adding checkout widgets after load; wait for a quiet DOM before automating.
+    try {
+      console.info('[ccpay userscript] wrapper loaded ' + frameDetails());
+      console.info('[ccpay userscript] ready wait start ' + frameDetails() + ` domStableMs=${domStableMs} maxWaitMs=${maxWaitMs} startDelayMs=${startDelayMs} loadWaitMs=${loadWaitMs}`);
+      const loadReason = await waitForLoadComplete(loadWaitMs);
+      console.info('[ccpay userscript] load wait done ' + loadReason + ' ' + frameDetails());
+      const stableReason = isHostedCheckoutTopFrame()
+        ? await waitForCheckoutReady(maxWaitMs)
+        : (isPayPalTopFrame()
+          ? await waitForPayPalReady(maxWaitMs)
+          : await waitForDomStable(domStableMs, maxWaitMs));
+      window.__ccpayUserScriptReadyWaitDoneAt = Date.now();
+      console.info('[ccpay userscript] DOM stable wait done ' + stableReason + ' ' + frameDetails());
+      await nextFrame();
+      await nextFrame();
+      await sleep(startDelayMs);
+    } catch (err) {
+      console.warn('[ccpay userscript] page-ready wait failed, continuing', err);
+    }
+    window.__ccpayUserScriptRunAt = Date.now();
+    console.info('[ccpay userscript] running uploaded script ' + frameDetails());
+    runCheckoutUserScript();
+    window.__ccpayInstallPaypalRerunWatcher();
+    window.__ccpayUserScriptReturnedAt = Date.now();
+    console.info('[ccpay userscript] uploaded script returned ' + frameDetails());
+  })();
+})();
+"""
+    wrapped_script = (
+        wrapped_script
+        .replace("__CHECKOUT_DOCUMENT_GUARD__", _checkout_userscript_document_guard())
+        .replace("__DOM_STABLE_MS__", str(dom_stable_ms))
+        .replace("__MAX_WAIT_MS__", str(max_wait_ms))
+        .replace("__START_DELAY_MS__", str(start_delay_ms))
+        .replace("__LOAD_WAIT_MS__", str(load_wait_ms))
+        .replace("__CHECKOUT_CONFIG__", runtime_json)
+        .replace("__USER_SCRIPT__", indented_script)
+    )
+    ctx.add_init_script(wrapped_script)
+    _log(
+        "      [Browser] 已注入 checkout user script: "
+        f"{script_path} sms={len(runtime_config.get('sms_pool') or [])} cards={len(runtime_config.get('cards') or [])}"
+    )
+    return {
+        "script_path": script_path,
+        "gm_shim": gm_shim_script,
+        "wrapped_script": wrapped_script,
+        "runtime_config": runtime_config,
+        "browser_cfg": browser_cfg,
+    }
+
+
+def _install_checkout_page_diagnostics(page) -> None:
+    """Mirror browser console and page errors into card.log for userscript debugging."""
+    if getattr(page, "_ccpay_checkout_diagnostics_installed", False):
+        return
+    try:
+        setattr(page, "_ccpay_checkout_diagnostics_installed", True)
+    except Exception:
+        pass
+    on = getattr(page, "on", None)
+    if not callable(on):
+        return
+
+    def _event_attr(obj, name: str) -> str:
+        value = getattr(obj, name, "")
+        if callable(value):
+            try:
+                value = value()
+            except Exception:
+                value = ""
+        return str(value or "")
+
+    def _on_console(msg) -> None:
+        msg_type = _event_attr(msg, "type") or "log"
+        text = _event_attr(msg, "text")
+        _log(f"      [Browser console:{msg_type}] {text[:1500]}")
+
+    def _on_page_error(exc) -> None:
+        _log(f"      [Browser pageerror] {str(exc)[:1500]}")
+
+    def _on_frame_navigated(frame) -> None:
+        try:
+            parent_frame = getattr(frame, "parent_frame", None)
+            if callable(parent_frame):
+                parent_frame = parent_frame()
+            is_main = parent_frame is None
+            frame_url = str(getattr(frame, "url", "") or "")
+        except Exception:
+            return
+        if is_main and frame_url:
+            _log(f"      [Browser] 页面导航: {frame_url[:300]}")
+
+    def _on_popup(popup) -> None:
+        _log(f"      [Browser] 检测到新弹窗/页面: {str(getattr(popup, 'url', '') or '')[:300]}")
+        _install_checkout_page_diagnostics(popup)
+
+    try:
+        on("console", _on_console)
+        on("pageerror", _on_page_error)
+        on("framenavigated", _on_frame_navigated)
+        on("popup", _on_popup)
+    except Exception as e:
+        _log(f"      [Browser] 安装页面诊断日志失败: {e}")
+
+
+def _checkout_page_runtime_state(page) -> dict:
+    """Read the visible document state; page.url can lag behind Firefox UI on PayPal redirects."""
+    evaluate = getattr(page, "evaluate", None)
+    page_url = str(getattr(page, "url", "") or "")
+    if not callable(evaluate):
+        return {"url": page_url, "pageUrl": page_url, "evaluateUnavailable": True}
+    try:
+        state = evaluate("""
+() => {
+  window.__ccpayPageRuntimeState = true;
+  const visibleText = (el) => {
+    if (!el) {
+      return '';
+    }
+    return [
+      el.id,
+      el.name,
+      el.autocomplete,
+      el.placeholder,
+      el.getAttribute && el.getAttribute('aria-label'),
+      el.getAttribute && el.getAttribute('data-testid'),
+      el.textContent
+    ].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();
+  };
+  const isVisible = (el) => {
+    if (!el) {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    const style = window.getComputedStyle(el);
+    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+  };
+  const text = document.body ? (document.body.innerText || '') : '';
+  const normalizedText = text.replace(/\\s+/g, ' ').trim();
+  const lowerText = normalizedText.toLowerCase();
+  const paypalTerminalError = location.host.includes('paypal.com') && (
+    lowerText.includes('sorry, something went wrong. please try again') ||
+    (lowerText.includes('something went wrong') && lowerText.includes('please try again') && lowerText.includes('return to merchant'))
+  );
+  const controls = Array.from(document.querySelectorAll('input, select, textarea, button, [role="button"]'))
+    .filter(isVisible)
+    .slice(0, 16)
+    .map(visibleText)
+    .filter(Boolean)
+    .join(' | ')
+    .slice(0, 700);
+  return {
+    url: location.href,
+    pageUrl: '',
+    readyState: document.readyState,
+    isPaypal: location.host.includes('paypal.com'),
+    isCheckout: location.host.includes('pay.openai.com') || location.host.includes('checkout.stripe.com'),
+    isChatgpt: location.host.includes('chatgpt.com'),
+    gmReady: Boolean(window.__ccpayGmXmlhttpRequestReady),
+    wrapperLoaded: Boolean(window.__ccpayUserScriptWrapperLoadedAt),
+    userScriptRun: Boolean(window.__ccpayUserScriptRunAt),
+    paypalWatcher: Boolean(window.__ccpayPaypalRerunWatcherStarted),
+    paypalTerminalError,
+    paypalTerminalErrorText: paypalTerminalError ? normalizedText.slice(0, 260) : '',
+    bodyTextLength: text.length,
+    bodySnippet: normalizedText.slice(0, 220),
+    controls
+  };
+}
+""")
+        if isinstance(state, dict):
+            state["pageUrl"] = page_url
+            return state
+    except Exception as e:
+        return {"url": page_url, "pageUrl": page_url, "evaluateError": str(e)}
+    return {"url": page_url, "pageUrl": page_url}
+
+
+def _checkout_runtime_state_signature(state: dict) -> str:
+    """Build a compact signature so keep-open diagnostics log only meaningful changes."""
+    return "|".join([
+        str(state.get("url") or ""),
+        str(state.get("pageUrl") or ""),
+        str(state.get("readyState") or ""),
+        "gm=1" if state.get("gmReady") else "gm=0",
+        "wrap=1" if state.get("wrapperLoaded") else "wrap=0",
+        "run=1" if state.get("userScriptRun") else "run=0",
+        "watch=1" if state.get("paypalWatcher") else "watch=0",
+        "paypal_error=1" if state.get("paypalTerminalError") else "paypal_error=0",
+        str(state.get("bodyTextLength") or 0),
+        str(state.get("controls") or "")[:220],
+    ])
+
+
+def _checkout_paypal_terminal_error(state: dict) -> str:
+    """Detect PayPal hard-error pages that cannot recover by waiting or rerunning the userscript."""
+    ready = str(state.get("readyState") or "").strip().lower()
+    if ready and ready != "complete":
+        return ""
+    if state.get("paypalTerminalError"):
+        return "something_went_wrong"
+    url = f"{state.get('url') or ''} {state.get('pageUrl') or ''}".lower()
+    text = " ".join([
+        str(state.get("bodySnippet") or ""),
+        str(state.get("controls") or ""),
+        str(state.get("paypalTerminalErrorText") or ""),
+    ]).lower()
+    if not (state.get("isPaypal") or "paypal.com" in url):
+        return ""
+    if "sorry, something went wrong" in text:
+        return "something_went_wrong"
+    if "something went wrong" in text and "please try again" in text and "return to merchant" in text:
+        return "something_went_wrong"
+    return ""
+
+
+def _checkout_terminal_error_confirm_seconds() -> float:
+    """Wait briefly so PayPal loading shells containing error strings do not get closed early."""
+    try:
+        return max(0.0, float(os.getenv("PAYPAL_CHECKOUT_TERMINAL_ERROR_CONFIRM_SECONDS", "8") or 8))
+    except Exception:
+        return 8.0
+
+
+def _close_checkout_context(ctx) -> None:
+    """Close Camoufox immediately when a terminal checkout page is detected."""
+    close = getattr(ctx, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def _log_checkout_runtime_state(page_index: int, page_count: int, state: dict) -> None:
+    """Write enough page state to diagnose missed PayPal script injection without dumping secrets."""
+    _log(
+        "      [Browser] keep-open page "
+        f"{page_index + 1}/{page_count}: "
+        f"url={str(state.get('url') or '')[:260]} "
+        f"page_url={str(state.get('pageUrl') or '')[:160]} "
+        f"ready={state.get('readyState', '')} "
+        f"gm={int(bool(state.get('gmReady')))} "
+        f"wrapper={int(bool(state.get('wrapperLoaded')))} "
+        f"run={int(bool(state.get('userScriptRun')))} "
+        f"watcher={int(bool(state.get('paypalWatcher')))} "
+        f"text={state.get('bodyTextLength', 0)} "
+        f"controls={str(state.get('controls') or '')[:260]}"
+    )
+
+
+def _maybe_reinject_checkout_userscript(page, userscript_bundle: dict | None, state: dict, reason: str) -> bool:
+    """Fallback for PayPal pages that were opened after the context init script was missed."""
+    if not userscript_bundle or not state.get("isPaypal"):
+        return False
+    if state.get("wrapperLoaded") and state.get("userScriptRun") and state.get("paypalWatcher"):
+        return False
+
+    now = time.time()
+    last_injected = float(getattr(page, "_ccpay_paypal_reinject_at", 0) or 0)
+    if last_injected and now - last_injected < 15:
+        return False
+    try:
+        setattr(page, "_ccpay_paypal_reinject_at", now)
+    except Exception:
+        pass
+
+    evaluate = getattr(page, "evaluate", None)
+    if not callable(evaluate):
+        return False
+    try:
+        if not state.get("gmReady") and userscript_bundle.get("gm_shim"):
+            evaluate(userscript_bundle["gm_shim"])
+        evaluate(userscript_bundle["wrapped_script"])
+        _log(
+            "      [Browser] PayPal 页面未检测到 userscript，已主动补注入 "
+            f"reason={reason} url={str(state.get('url') or '')[:260]}"
+        )
+        return True
+    except Exception as e:
+        _log(f"      [Browser] PayPal userscript 补注入失败 reason={reason}: {e}")
+        return False
+
+
+def _checkout_submit_state(page) -> dict:
+    """Inspect whether the hosted checkout form is ready for the final submit click."""
+    evaluate = getattr(page, "evaluate", None)
+    if not callable(evaluate):
+        return {"ready": False, "reason": "evaluate-unavailable"}
+    try:
+        state = evaluate("""
+() => {
+  const visibleText = (el) => {
+    if (!el) {
+      return '';
+    }
+    return [
+      el.getAttribute && el.getAttribute('aria-label'),
+      el.textContent,
+      el.value
+    ].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();
+  };
+  const isVisible = (el) => {
+    if (!el) {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    const style = window.getComputedStyle(el);
+    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+  };
+  const checkoutHost = location.host.includes('pay.openai.com') || location.host.includes('checkout.stripe.com');
+  const pageText = document.body ? (document.body.innerText || document.body.textContent || '') : '';
+  const zipError = /Invalid ZIP code|Invalid postal code/i.test(pageText);
+  const terms = document.getElementById('termsOfServiceConsentCheckbox') ||
+    Array.from(document.querySelectorAll('input[type="checkbox"], [role="checkbox"]')).find((el) => {
+      const text = visibleText(el.closest('label') || el.parentElement);
+      return /(charged|terms|privacy|subscribe|cancel any time)/i.test(text);
+    });
+  const termsReady = !terms || terms.checked === true || terms.getAttribute('aria-checked') === 'true';
+  const presentBillingFields = ['billingAddressLine1', 'billingLocality', 'billingPostalCode']
+    .map((id) => document.getElementById(id))
+    .filter(Boolean);
+  const billingFieldsReady = presentBillingFields.length === 0 || presentBillingFields.every((el) => {
+    // Post-PayPal confirmation pages may only show terms + Subscribe; when
+    // billing fields are absent, do not block the final submit rescue.
+    return String(el.value || '').trim();
+  });
+  const fieldReady = billingFieldsReady;
+  if (!fieldReady && presentBillingFields.length > 0) {
+    presentBillingFields.forEach((el) => {
+      if (!String(el.value || '').trim()) {
+        el.setAttribute('data-ccpay-empty-billing-field', '1');
+      }
+    });
+  }
+  const buttons = Array.from(document.querySelectorAll('button')).filter(isVisible);
+  const button = buttons.find((el) => {
+    const text = visibleText(el);
+    const isSubmitLike = el.getAttribute('data-testid') === 'hosted-payment-submit-button' ||
+      el.getAttribute('data-testid') === 'submit-button' ||
+      /SubmitButton--complete/.test(el.className || '') ||
+      /(Pay and subscribe|Subscribe|^Pay$)/i.test(text);
+    return isSubmitLike && !/PayPal|Card/i.test(text);
+  });
+  const disabled = !button || button.disabled || button.getAttribute('aria-disabled') === 'true';
+  let reason = 'ready';
+  if (!checkoutHost) {
+    reason = 'not-checkout-host';
+  } else if (zipError) {
+    reason = 'billing-zip-invalid';
+  } else if (!termsReady) {
+    reason = 'terms-not-checked';
+  } else if (!fieldReady) {
+    reason = 'billing-fields-not-ready';
+  } else if (!button) {
+    reason = 'submit-button-not-found';
+  } else if (disabled) {
+    reason = 'submit-button-disabled';
+  }
+  return {
+    ready: checkoutHost && !zipError && termsReady && fieldReady && Boolean(button) && !disabled,
+    reason,
+    url: location.href,
+    buttonText: button ? visibleText(button) : '',
+  };
+}
+""")
+        return state if isinstance(state, dict) else {"ready": False, "reason": "invalid-state"}
+    except Exception as e:
+        return {"ready": False, "reason": f"evaluate-failed: {e}"}
+
+
+def _click_checkout_submit_with_playwright(page, browser_cfg: dict) -> bool:
+    """Use Playwright's trusted click as a fallback after the uploaded script fills the checkout form."""
+    if browser_cfg.get("user_script_submit_rescue_enabled", True) is False:
+        return False
+    attempts = _checkout_browser_int(browser_cfg, "user_script_submit_rescue_attempts", 2, 0, 5)
+    interval_ms = _checkout_browser_int(browser_cfg, "user_script_submit_rescue_interval_ms", 4000, 500, 20000)
+    if attempts <= 0:
+        return False
+
+    locator_fn = getattr(page, "locator", None)
+    wait_for_timeout = getattr(page, "wait_for_timeout", None)
+    clicked = False
+
+    def _last_locator(locator):
+        last = getattr(locator, "last", None)
+        if callable(last):
+            return last()
+        return last or locator
+
+    def _locator_has_match(locator) -> bool:
+        count = getattr(locator, "count", None)
+        if not callable(count):
+            return True
+        try:
+            return count() > 0
+        except Exception:
+            return True
+
+    def _mark_final_submit_button() -> dict:
+        evaluate = getattr(page, "evaluate", None)
+        if not callable(evaluate):
+            return {"found": False, "reason": "evaluate-unavailable"}
+        try:
+            marked = evaluate("""
+() => {
+  const visibleText = (el) => {
+    if (!el) {
+      return '';
+    }
+    return [
+      el.getAttribute && el.getAttribute('aria-label'),
+      el.textContent,
+      el.value
+    ].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();
+  };
+  const isVisible = (el) => {
+    if (!el) {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    const style = window.getComputedStyle(el);
+    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+  };
+  document.querySelectorAll('[data-ccpay-final-submit]').forEach((el) => {
+    el.removeAttribute('data-ccpay-final-submit');
+  });
+  const candidates = Array.from(document.querySelectorAll('button')).filter((el) => {
+    if (!isVisible(el)) {
+      return false;
+    }
+    const text = visibleText(el);
+    const testId = el.getAttribute('data-testid') || '';
+    const className = String(el.className || '');
+    if (/card-accordion-item-button|paypal-accordion-item-button/i.test(testId)) {
+      return false;
+    }
+    if (/PayPal|Pay with card|Pay with PayPal/i.test(text)) {
+      return false;
+    }
+    return testId === 'hosted-payment-submit-button' ||
+      testId === 'submit-button' ||
+      /SubmitButton--complete/.test(className) ||
+      /^(Pay and subscribe|Subscribe|Pay)(\\s*Processing)?$/i.test(text);
+  });
+  const button = candidates[candidates.length - 1];
+  if (!button) {
+    return { found: false, reason: 'submit-button-not-found' };
+  }
+  button.setAttribute('data-ccpay-final-submit', '1');
+  return { found: true, text: visibleText(button), testId: button.getAttribute('data-testid') || '' };
+}
+""")
+            return marked if isinstance(marked, dict) else {"found": False, "reason": "invalid-marker-result"}
+        except Exception as e:
+            return {"found": False, "reason": f"marker-failed: {e}"}
+
+    def _find_submit_button():
+        if not callable(locator_fn):
+            return None, {"found": False, "reason": "locator-unavailable"}
+        selector_locator = locator_fn(
+            "button[data-testid='hosted-payment-submit-button'], "
+            "button[data-testid='submit-button'], "
+            "button.SubmitButton--complete"
+        )
+        if _locator_has_match(selector_locator):
+            return _last_locator(selector_locator), {"found": True, "reason": "selector"}
+        marked = _mark_final_submit_button()
+        if marked.get("found"):
+            marker_locator = locator_fn("button[data-ccpay-final-submit='1']")
+            if _locator_has_match(marker_locator):
+                return _last_locator(marker_locator), marked
+        get_by_role = getattr(page, "get_by_role", None)
+        if callable(get_by_role):
+            role_locator = get_by_role("button", name=re.compile(r"^(Pay and subscribe|Subscribe|Pay)$", re.I))
+            if _locator_has_match(role_locator):
+                return _last_locator(role_locator), {"found": True, "reason": "role-exact"}
+        return None, marked
+
+    for attempt in range(1, attempts + 1):
+        state = _checkout_submit_state(page)
+        if not state.get("ready"):
+            _log(
+                "      [Browser] final submit rescue 等待中 "
+                f"({attempt}/{attempts}): {state.get('reason')} text={state.get('buttonText', '')[:80]}"
+            )
+            try:
+                if callable(wait_for_timeout):
+                    wait_for_timeout(interval_ms)
+                else:
+                    time.sleep(interval_ms / 1000)
+            except Exception:
+                pass
+            continue
+
+        try:
+            button, marker = _find_submit_button()
+            if button is None:
+                _log(f"      [Browser] final submit rescue 未找到可点击按钮: {marker.get('reason')}")
+                return clicked
+            button.click(timeout=5000)
+            clicked = True
+            _log(f"      [Browser] final submit rescue 已点击: {str(state.get('buttonText') or '')[:80]}")
+            try:
+                if callable(wait_for_timeout):
+                    wait_for_timeout(interval_ms)
+                else:
+                    time.sleep(interval_ms / 1000)
+            except Exception:
+                pass
+            post_state = _checkout_submit_state(page)
+            if not post_state.get("ready"):
+                return True
+        except Exception as e:
+            _log(f"      [Browser] final submit rescue 点击失败 ({attempt}/{attempts}): {e}")
+            try:
+                if callable(wait_for_timeout):
+                    wait_for_timeout(interval_ms)
+                else:
+                    time.sleep(interval_ms / 1000)
+            except Exception:
+                pass
+
+    return clicked
+
+
+def _wait_for_checkout_userscript_start(page, browser_cfg: dict) -> None:
+    """Wait for the top checkout document to start the uploaded script before snapshot/keep-open."""
+    dom_stable_ms = _checkout_browser_int(browser_cfg, "user_script_dom_stable_ms", 1200, 100, 10000)
+    max_wait_ms = _checkout_browser_int(browser_cfg, "user_script_max_wait_ms", 30000, dom_stable_ms, 120000)
+    start_delay_ms = _checkout_browser_int(browser_cfg, "user_script_start_delay_ms", 1500, 0, 60000)
+    default_timeout = max_wait_ms + start_delay_ms + 5000
+    timeout_ms = _checkout_browser_int(browser_cfg, "user_script_start_timeout_ms", default_timeout, 1000, 180000)
+    post_start_wait_ms = _checkout_browser_int(browser_cfg, "user_script_post_start_wait_ms", 15000, 0, 60000)
+    wait_for_function = getattr(page, "wait_for_function", None)
+    started = False
+
+    if callable(wait_for_function):
+        try:
+            _log(f"      [Browser] 等待 checkout user script 启动 (timeout={timeout_ms}ms) ...")
+            wait_for_function("() => Boolean(window.__ccpayUserScriptRunAt)", timeout=timeout_ms)
+            _log("      [Browser] checkout user script 已启动")
+            started = True
+        except Exception as e:
+            _log(f"      [Browser] 等待 checkout user script 启动超时/失败，继续保持浏览器打开: {e}")
+
+    if started and post_start_wait_ms > 0:
+        # Keep Playwright active briefly so delayed clicks/timers inside the uploaded script can fire visibly.
+        wait_for_timeout = getattr(page, "wait_for_timeout", None)
+        try:
+            if callable(wait_for_timeout):
+                wait_for_timeout(post_start_wait_ms)
+            else:
+                time.sleep(post_start_wait_ms / 1000)
+        except Exception:
+            pass
+        _click_checkout_submit_with_playwright(page, browser_cfg)
+
+
+def _wait_for_camoufox_close(ctx, userscript_bundle: dict | None = None) -> dict | None:
+    """Block until the visible Camoufox window closes or checkout redirects back to ChatGPT."""
+    seen_states: dict[int, str] = {}
+    terminal_error_seen: dict[int, tuple[str, float]] = {}
+    seen_page_count: int | None = None
+    while True:
+        try:
+            pages = list(getattr(ctx, "pages", []) or [])
+        except Exception:
+            return
+        if not pages:
+            return
+        if seen_page_count != len(pages):
+            seen_page_count = len(pages)
+            _log(f"      [Browser] keep-open page count: {seen_page_count}")
+        alive = []
+        for index, page in enumerate(pages):
+            is_closed = getattr(page, "is_closed", None)
+            if callable(is_closed):
+                try:
+                    if is_closed():
+                        continue
+                except Exception:
+                    continue
+            alive.append(page)
+            _install_checkout_page_diagnostics(page)
+            state = _checkout_page_runtime_state(page)
+            page_id = id(page)
+            signature = _checkout_runtime_state_signature(state)
+            if seen_states.get(page_id) != signature:
+                seen_states[page_id] = signature
+                _log_checkout_runtime_state(index, len(pages), state)
+            state_url = str(state.get("url") or state.get("pageUrl") or "")
+            terminal_error = _checkout_paypal_terminal_error(state)
+            if terminal_error:
+                now = time.time()
+                first_reason, first_seen = terminal_error_seen.get(page_id, (terminal_error, now))
+                if first_reason != terminal_error:
+                    first_reason, first_seen = terminal_error, now
+                terminal_error_seen[page_id] = (first_reason, first_seen)
+                confirm_seconds = _checkout_terminal_error_confirm_seconds()
+                elapsed = now - first_seen
+                if elapsed < confirm_seconds:
+                    _log(
+                        "      [Browser] PayPal 疑似错误页，等待稳定确认: "
+                        f"reason={terminal_error} elapsed={elapsed:.1f}/{confirm_seconds:.1f}s "
+                        f"url={state_url[:220]}"
+                    )
+                    continue
+                _safe_screenshot(page, "/tmp/paypal_checkout_terminal_error.png")
+                _log(
+                    "      [Browser] PayPal checkout 错误页，关闭浏览器并标记失败: "
+                    f"reason={terminal_error} url={state_url[:260]} "
+                    f"text={str(state.get('paypalTerminalErrorText') or state.get('bodySnippet') or '')[:220]}"
+                )
+                _close_checkout_context(ctx)
+                raise RuntimeError(f"PayPal checkout 错误页: {terminal_error}")
+            terminal_error_seen.pop(page_id, None)
+            if state.get("isChatgpt") or "://chatgpt.com" in state_url:
+                _log(f"      [Browser] PayPal checkout 已跳转 ChatGPT，判定支付完成: {state_url[:260]}")
+                return {"state": "checkout_completed", "url": state_url or "https://chatgpt.com/"}
+            _maybe_reinject_checkout_userscript(page, userscript_bundle, state, "keep-open")
+        if not alive:
+            return
+        time.sleep(1)
+
+
+def _checkout_open_wait_until(browser_cfg: dict, has_proxy: bool) -> str:
+    """Pick a navigation wait mode that does not hang on slow third-party resources."""
+    raw = str(browser_cfg.get("open_wait_until") or "").strip().lower()
+    if raw in {"commit", "domcontentloaded", "load", "networkidle"}:
+        return raw
+    return "domcontentloaded" if has_proxy else "load"
+
+
+def _checkout_open_profile_dir(browser_cfg: dict, checkout_url: str) -> str:
+    """Use a fresh Camoufox profile per checkout unless the operator explicitly opts into sharing one."""
+    explicit = str((browser_cfg or {}).get("open_profile_dir") or "").strip()
+    if explicit:
+        return os.path.abspath(os.path.expanduser(explicit))
+    digest = hashlib.sha256(str(checkout_url or "").encode("utf-8")).hexdigest()[:10]
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    profile_name = f"checkout_{stamp}_{os.getpid()}_{digest}_{uuid.uuid4().hex[:8]}"
+    return os.path.join(_OUTPUT_DIR, "paypal_link_open_profiles", profile_name)
+
+
+def _checkout_document_signal(page) -> dict:
+    """Inspect whether the top checkout document has real DOM content."""
+    page_url = str(getattr(page, "url", "") or "")
+    evaluate = getattr(page, "evaluate", None)
+    if not callable(evaluate):
+        return {
+            "url": page_url,
+            "readyState": "unknown",
+            "bodyTextLength": 1,
+            "bodyChildCount": 1,
+            "hasCheckoutSignal": False,
+            "blank": False,
+            "evaluateUnavailable": True,
+        }
+    try:
+        state = evaluate("""
+() => {
+  const body = document.body;
+  const text = body ? (body.innerText || body.textContent || '').trim() : '';
+  const childCount = body ? body.children.length : 0;
+  const hasCheckoutSignal = Boolean(document.querySelector(
+    '[data-testid="paypal-accordion-item-button"], .paypal-accordion-item button, ' +
+    'button[data-testid="hosted-payment-submit-button"], button[data-testid="submit-button"], ' +
+    '#termsOfServiceConsentCheckbox, iframe'
+  )) || /Payment method|Pay with PayPal|Contact information|Subscribe/i.test(text);
+  return {
+    url: location.href,
+    readyState: document.readyState,
+    bodyTextLength: text.length,
+    bodyChildCount: childCount,
+    hasCheckoutSignal,
+    blank: !hasCheckoutSignal && text.length === 0 && childCount === 0
+  };
+}
+""")
+        if isinstance(state, dict):
+            return state
+    except Exception as e:
+        return {
+            "url": page_url,
+            "readyState": "unknown",
+            "bodyTextLength": 0,
+            "bodyChildCount": 0,
+            "hasCheckoutSignal": False,
+            "blank": True,
+            "evaluateError": str(e),
+        }
+    return {
+        "url": page_url,
+        "readyState": "unknown",
+        "bodyTextLength": 0,
+        "bodyChildCount": 0,
+        "hasCheckoutSignal": False,
+        "blank": True,
+    }
+
+
+def _checkout_document_has_content(signal: dict) -> bool:
+    """Return true only when the navigation produced something the script can work with."""
+    try:
+        body_text_len = int(signal.get("bodyTextLength") or 0)
+    except Exception:
+        body_text_len = 0
+    try:
+        child_count = int(signal.get("bodyChildCount") or 0)
+    except Exception:
+        child_count = 0
+    return bool(signal.get("hasCheckoutSignal") or body_text_len > 0 or child_count > 0)
+
+
+class _CheckoutUserscriptCollector:
+    """Collect Playwright init scripts so native browsers can load them another way."""
+
+    def __init__(self):
+        self.init_scripts = []
+        self.exposed = {}
+
+    def expose_function(self, name, callback):
+        self.exposed[name] = callback
+
+    def expose_binding(self, name, callback):
+        self.exposed[name] = callback
+
+    def add_init_script(self, script):
+        self.init_scripts.append(script)
+
+
+def _firefox_proxy_prefs_from_url(proxy_url: str) -> dict:
+    """Translate the prepared gost/local proxy URL into Firefox profile prefs."""
+    proxy_url = str(proxy_url or "").strip()
+    if not proxy_url:
+        return {}
+    pp = urllib.parse.urlparse(proxy_url)
+    if not pp.scheme or not pp.hostname or not pp.port:
+        return {}
+    if pp.username or pp.password:
+        raise RuntimeError("Firefox 打开 PayPal checkout 需要无认证本地代理；请先用 gost 转成本地 socks5 中继")
+    host = pp.hostname
+    port = int(pp.port)
+    if host in ("127.0.0.1", "localhost", "::1"):
+        try:
+            with socket.create_connection((host, port), timeout=2):
+                pass
+        except Exception as e:
+            raise RuntimeError(f"本地代理未监听: {host}:{port}，无法打开 Firefox checkout 页面") from e
+    prefs = {
+        "network.proxy.type": 1,
+        "network.proxy.no_proxies_on": "localhost, 127.0.0.1",
+    }
+    scheme = pp.scheme.lower()
+    if scheme in ("socks5", "socks5h", "socks"):
+        prefs.update({
+            "network.proxy.socks": host,
+            "network.proxy.socks_port": port,
+            "network.proxy.socks_version": 5,
+            "network.proxy.socks_remote_dns": True,
+        })
+        return prefs
+    if scheme in ("http", "https"):
+        prefs.update({
+            "network.proxy.http": host,
+            "network.proxy.http_port": port,
+            "network.proxy.ssl": host,
+            "network.proxy.ssl_port": port,
+        })
+        return prefs
+    raise RuntimeError(f"Firefox 暂不支持此代理协议: {pp.scheme}")
+
+
+# ---------------------------------------------------------------------------
+# CapSolver DataDome (DatadomeSliderTask) integration for the Firefox
+# checkout-only path.
+#
+# Doc: https://docs.capsolver.com/zh/guide/captcha/datadome/
+#
+# Why we run our own bridge instead of the CapSolver browser extension:
+#   The CapSolver Firefox extension does not advertise DataDome support
+#   (only reCAPTCHA / hCaptcha / FunCaptcha / Cloudflare / AWS / GeeTest).
+#   PayPal/Stripe sometimes serve DataDome slider, so we wire createTask
+#   + getTaskResult into our existing checkout helper extension and inject
+#   the resulting `datadome` cookie via browser.cookies.set.
+#
+# Hard requirements per CapSolver docs:
+#   * proxy is mandatory; rotating proxies are rejected by DataDome
+#   * userAgent sent to CapSolver MUST match the browser UA exactly
+#   * UA must be one of CapSolver's recommended Chrome 137-146 strings;
+#     Firefox is therefore overridden via general.useragent.override
+# ---------------------------------------------------------------------------
+
+DATADOME_DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+)
+
+DATADOME_RECOMMENDED_USER_AGENTS = tuple(
+    f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    f"(KHTML, like Gecko) Chrome/{ver}.0.0.0 Safari/537.36"
+    for ver in range(146, 136, -1)
+)
+
+
+def _capsolver_proxy_from_url(proxy_url: str) -> str:
+    """Translate a standard proxy URL to CapSolver classic 'host:port[:user:pass]'."""
+    raw = str(proxy_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        from urllib.parse import urlparse, unquote
+        parsed = urlparse(raw)
+    except Exception:
+        return ""
+    host = parsed.hostname or ""
+    port = parsed.port
+    if not host or not port:
+        return ""
+    if host in ("127.0.0.1", "localhost", "::1"):
+        # Local relays cannot be reached by CapSolver's solver fleet.
+        return ""
+    user = unquote(parsed.username or "")
+    password = unquote(parsed.password or "")
+    if user and password:
+        return f"{host}:{port}:{user}:{password}"
+    return f"{host}:{port}"
+
+
+def _normalize_capsolver_proxy(value: str) -> str:
+    """Accept either url-form or CapSolver classic form; return classic 'host:port[:user:pass]'."""
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    if "://" in s:
+        return _capsolver_proxy_from_url(s)
+    # already CapSolver-classic shape; sanity-check it has at least host:port
+    parts = s.split(":")
+    if len(parts) < 2:
+        return ""
+    if not parts[0] or not parts[1].isdigit():
+        return ""
+    if parts[0] in ("127.0.0.1", "localhost", "::1"):
+        return ""
+    return s
+
+
+def _capsolver_datadome_runtime(cfg: dict) -> dict:
+    """Resolve DataDome runtime config or return {} when disabled / not configured.
+
+    Proxy resolution order:
+      1. cfg.captcha.datadome.proxy            (user-typed)
+      2. cfg.captcha.datadome._resolved_proxy  (pipeline-injected from webshare)
+    """
+    if not isinstance(cfg, dict):
+        return {}
+    captcha_cfg = cfg.get("captcha") if isinstance(cfg.get("captcha"), dict) else {}
+    dd_cfg = captcha_cfg.get("datadome") if isinstance(captcha_cfg.get("datadome"), dict) else {}
+    if not dd_cfg.get("enabled"):
+        return {}
+    api_url = str(captcha_cfg.get("api_url") or "").strip()
+    api_key = str(captcha_cfg.get("api_key") or captcha_cfg.get("client_key") or "").strip()
+    if not api_url or not api_key:
+        return {}
+    proxy = _normalize_capsolver_proxy(
+        dd_cfg.get("proxy") or dd_cfg.get("_resolved_proxy") or ""
+    )
+    if not proxy:
+        return {}
+    user_agent = str(dd_cfg.get("user_agent") or "").strip() or DATADOME_DEFAULT_USER_AGENT
+
+    def _bounded(name: str, default: int, lo: int, hi: int) -> int:
+        try:
+            return max(lo, min(int(dd_cfg.get(name, default) or default), hi))
+        except (TypeError, ValueError):
+            return default
+
+    target_hosts_raw = dd_cfg.get("target_hosts") or [
+        "paypal.com",
+        "www.paypal.com",
+        "checkout.stripe.com",
+        "pay.openai.com",
+    ]
+    target_hosts = sorted({
+        str(h or "").strip().lower()
+        for h in target_hosts_raw
+        if str(h or "").strip()
+    })
+    # DataDome serves /captcha/?t=fe from one of these hostnames. Customers
+    # frequently CNAME a subdomain to DataDome (e.g. PayPal -> geo.ddc.paypal.com).
+    captcha_hosts_raw = dd_cfg.get("captcha_hosts") or [
+        "geo.captcha-delivery.com",
+        "geo.ddc.paypal.com",
+    ]
+    captcha_hosts = sorted({
+        str(h or "").strip().lower()
+        for h in captcha_hosts_raw
+        if str(h or "").strip()
+    })
+    return {
+        "enabled": True,
+        "api_url": api_url.rstrip("/"),
+        "api_key": api_key,
+        "app_id": str(dd_cfg.get("app_id") or "").strip(),
+        "proxy": proxy,
+        "user_agent": user_agent,
+        "max_retries": _bounded("max_retries", 3, 0, 10),
+        "poll_interval_ms": _bounded("poll_interval_ms", 2500, 500, 30000),
+        "poll_timeout_s": _bounded("poll_timeout_s", 120, 10, 600),
+        "target_hosts": target_hosts,
+        "captcha_hosts": captcha_hosts,
+    }
+
+
+def _firefox_datadome_content_script(captcha_hosts: list[str] | None = None) -> str:
+    """Detect DataDome slider iframes and ask background to solve via CapSolver."""
+    hosts = sorted({str(h or "").strip().lower() for h in (captcha_hosts or []) if str(h or "").strip()})
+    if not hosts:
+        hosts = ["geo.captcha-delivery.com", "geo.ddc.paypal.com"]
+    hosts_literal = json.dumps(hosts, ensure_ascii=True)
+    return r"""
+(() => {
+  if (window.__ccpayDatadomeContentReady) return;
+  window.__ccpayDatadomeContentReady = true;
+
+  const LOG = '[ccpay datadome cs]';
+  const DATADOME_HOSTS = new Set(__CAPTCHA_HOSTS__);
+  const DATADOME_PATH_PREFIX = '/captcha/';
+
+  function isDatadomeUrl(url) {
+    try {
+      const u = new URL(String(url || ''));
+      return DATADOME_HOSTS.has(u.hostname) && u.pathname.indexOf(DATADOME_PATH_PREFIX) === 0;
+    } catch (_e) {
+      return false;
+    }
+  }""".replace("__CAPTCHA_HOSTS__", hosts_literal) + r"""
+
+  // CapSolver DatadomeSliderTask only handles t=fe (slider). t=bv (interstitial /
+  // device check) is a different challenge and needs a different solver.
+  function isSliderChallenge(url) {
+    try {
+      return new URL(String(url || '')).searchParams.get('t') === 'fe';
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  console.info(LOG, 'content script loaded at', location.href.slice(0, 200));
+
+  const seen = new Set();
+  const runtimeApi = (typeof browser !== 'undefined' && browser.runtime) ? browser.runtime
+    : (typeof chrome !== 'undefined' && chrome.runtime ? chrome.runtime : null);
+
+  function dispatch(captchaUrl, where) {
+    if (!captchaUrl || seen.has(captchaUrl)) return;
+    if (!runtimeApi) { console.warn(LOG, 'no runtime API'); return; }
+    seen.add(captchaUrl);
+    if (seen.size > 32) seen.clear();
+    console.info(LOG, 'dispatch', where, captchaUrl.slice(0, 200));
+    try {
+      const send = runtimeApi.sendMessage({
+        type: 'ccpay_solve_datadome',
+        captchaUrl: captchaUrl,
+        websiteURL: location.href,
+      });
+      if (send && typeof send.catch === 'function') send.catch((e) => console.warn(LOG, 'sendMessage failed', e));
+    } catch (e) { console.warn(LOG, 'sendMessage threw', e); }
+  }
+
+  function scanIframes(scope) {
+    const root = scope || document;
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    // Two selectors: explicit src OR data-src (DD lazy-loads sometimes).
+    const frames = root.querySelectorAll('iframe');
+    frames.forEach((el) => {
+      const src = el.src || el.getAttribute('src') || el.getAttribute('data-src') || '';
+      if (isDatadomeUrl(src) && isSliderChallenge(src)) dispatch(src, 'iframe-scan');
+    });
+  }
+
+  function scanTopLevel() {
+    // Content scripts injected into the captcha-delivery iframe itself land here.
+    if (!isDatadomeUrl(location.href)) return;
+    if (!isSliderChallenge(location.href)) return;
+    dispatch(location.href, 'top-level-frame');
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => {
+      scanTopLevel();
+      scanIframes(document);
+    }, { once: true });
+  } else {
+    scanTopLevel();
+    scanIframes(document);
+  }
+
+  // Observe both subtree additions AND attribute mutations on existing iframes
+  // (DataDome pattern: insert empty <iframe> first, then set src async).
+  const observer = new MutationObserver((mutations) => {
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i];
+      if (m.type === 'attributes' && m.target && m.target.tagName === 'IFRAME') {
+        const src = m.target.src || m.target.getAttribute('src') || '';
+        if (isDatadomeUrl(src) && isSliderChallenge(src)) dispatch(src, 'iframe-attr-change');
+        continue;
+      }
+      if (!m.addedNodes) continue;
+      m.addedNodes.forEach((n) => {
+        if (!n || n.nodeType !== 1) return;
+        if (n.tagName === 'IFRAME') {
+          const src = n.src || n.getAttribute('src') || '';
+          if (isDatadomeUrl(src) && isSliderChallenge(src)) dispatch(src, 'iframe-added');
+        }
+        if (typeof n.querySelectorAll === 'function') scanIframes(n);
+      });
+    }
+  });
+  try {
+    observer.observe(document.documentElement || document, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['src'],
+    });
+  } catch (e) { console.warn(LOG, 'observe failed', e); }
+})();
+"""
+
+
+def _firefox_datadome_background_module(datadome_cfg: dict) -> str:
+    """Return the JS module appended to background.js when DataDome is enabled."""
+    runtime = json.dumps(datadome_cfg, ensure_ascii=True)
+    return f"""
+
+// ---------------- CapSolver DataDome integration ----------------
+const DATADOME_RUNTIME = {runtime};
+const datadomeInflight = new Map();
+
+async function solveDatadomeOnce(captchaUrl, websiteURL, tabId) {{
+  const cfg = DATADOME_RUNTIME;
+  const taskBody = {{
+    clientKey: cfg.api_key,
+    task: {{
+      type: 'DatadomeSliderTask',
+      captchaUrl: captchaUrl,
+      userAgent: cfg.user_agent,
+      proxy: cfg.proxy,
+    }},
+  }};
+  if (cfg.app_id) taskBody.appId = cfg.app_id;
+  let createResp;
+  try {{
+    createResp = await fetch(cfg.api_url + '/createTask', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify(taskBody),
+    }});
+  }} catch (e) {{
+    return {{ ok: false, error: 'createTask_network: ' + (e && e.message || e) }};
+  }}
+  let create;
+  try {{ create = await createResp.json(); }} catch (_e) {{ return {{ ok: false, error: 'createTask_json' }}; }}
+  if (Number(create.errorId || 0) !== 0 || !create.taskId) {{
+    return {{ ok: false, error: 'createTask: ' + (create.errorCode || create.errorDescription || JSON.stringify(create)) }};
+  }}
+  const taskId = create.taskId;
+  const deadline = Date.now() + (cfg.poll_timeout_s * 1000);
+  while (Date.now() < deadline) {{
+    await new Promise((r) => setTimeout(r, cfg.poll_interval_ms));
+    let pollResp;
+    try {{
+      pollResp = await fetch(cfg.api_url + '/getTaskResult', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ clientKey: cfg.api_key, taskId: taskId }}),
+      }});
+    }} catch (e) {{
+      console.warn('[ccpay datadome] poll network', e && e.message || e);
+      continue;
+    }}
+    let got;
+    try {{ got = await pollResp.json(); }} catch (_e) {{ continue; }}
+    if (got.status === 'ready' && got.solution && got.solution.cookie) {{
+      const applied = await applyDatadomeCookie(got.solution.cookie, websiteURL);
+      if (!applied) return {{ ok: false, error: 'cookie_apply_failed' }};
+      try {{ await browser.tabs.reload(tabId, {{ bypassCache: true }}); }} catch (_e) {{}}
+      return {{ ok: true }};
+    }}
+    if (Number(got.errorId || 0) !== 0) {{
+      return {{ ok: false, error: 'poll: ' + (got.errorCode || got.errorDescription || JSON.stringify(got)) }};
+    }}
+  }}
+  return {{ ok: false, error: 'poll_timeout' }};
+}}
+
+async function applyDatadomeCookie(setCookieStr, websiteURL) {{
+  try {{
+    const parts = String(setCookieStr || '')
+      .split(';')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return false;
+    const head = parts[0];
+    const eq = head.indexOf('=');
+    if (eq < 0) return false;
+    const name = head.slice(0, eq).trim();
+    const value = head.slice(eq + 1).trim();
+    if (!name) return false;
+    const opts = {{ url: websiteURL, name: name, value: value, path: '/', secure: true }};
+    let domainAttr = '';
+    let sameSite = 'no_restriction';
+    for (let i = 1; i < parts.length; i++) {{
+      const attr = parts[i];
+      const idx = attr.indexOf('=');
+      const k = (idx < 0 ? attr : attr.slice(0, idx)).trim().toLowerCase();
+      const v = idx < 0 ? '' : attr.slice(idx + 1).trim();
+      if (k === 'max-age' && v) {{
+        const secs = parseInt(v, 10);
+        if (Number.isFinite(secs)) opts.expirationDate = Math.floor(Date.now() / 1000) + secs;
+      }} else if (k === 'domain' && v) {{
+        domainAttr = v.replace(/^\\./, '');
+      }} else if (k === 'path' && v) {{
+        opts.path = v;
+      }} else if (k === 'samesite' && v) {{
+        const sv = v.toLowerCase();
+        sameSite = sv === 'none' ? 'no_restriction' : (sv === 'strict' ? 'strict' : 'lax');
+      }} else if (k === 'secure') {{
+        opts.secure = true;
+      }}
+    }}
+    opts.sameSite = sameSite;
+    let targetHost = '';
+    try {{ targetHost = new URL(websiteURL).hostname; }} catch (_e) {{}}
+    const primary = Object.assign({{}}, opts);
+    primary.domain = domainAttr || targetHost;
+    if (!primary.domain) return false;
+    await browser.cookies.set(primary);
+    if (targetHost) {{
+      const labels = targetHost.split('.');
+      if (labels.length >= 2) {{
+        const parent = labels.slice(-2).join('.');
+        if (parent && parent !== primary.domain) {{
+          try {{ await browser.cookies.set(Object.assign({{}}, opts, {{ domain: '.' + parent }})); }} catch (_e) {{}}
+        }}
+      }}
+    }}
+    return true;
+  }} catch (e) {{
+    console.warn('[ccpay datadome] applyDatadomeCookie', e && e.message || e);
+    return false;
+  }}
+}}
+
+async function handleSolveDatadome(message, sender) {{
+  const tabId = sender && sender.tab && sender.tab.id;
+  const captchaUrl = String((message && message.captchaUrl) || '');
+  const websiteURL = String((message && message.websiteURL) || (sender && sender.tab && sender.tab.url) || '');
+  if (!captchaUrl || tabId === undefined) {{
+    console.warn('[ccpay datadome] invalid_request url=' + captchaUrl + ' tabId=' + tabId);
+    return {{ ok: false, error: 'invalid_request' }};
+  }}
+  if (datadomeInflight.has(captchaUrl)) {{
+    return datadomeInflight.get(captchaUrl);
+  }}
+  const cfg = DATADOME_RUNTIME;
+  const maxRetries = (cfg && cfg.max_retries) || 0;
+  console.info('[ccpay datadome] solve start url=' + captchaUrl.slice(0, 200));
+  const promise = (async () => {{
+    let lastErr = '';
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {{
+      const r = await solveDatadomeOnce(captchaUrl, websiteURL, tabId);
+      console.info('[ccpay datadome] attempt=' + (attempt + 1) + '/' + (maxRetries + 1) + ' result=' + JSON.stringify(r));
+      if (r.ok) return r;
+      lastErr = r.error || 'unknown';
+    }}
+    return {{ ok: false, error: lastErr }};
+  }})();
+  datadomeInflight.set(captchaUrl, promise);
+  promise.finally(() => datadomeInflight.delete(captchaUrl));
+  return promise;
+}}
+
+// webRequest fires for every DataDome /captcha/ load (iframe src, fetch, redirect).
+// This is the most reliable signal — independent of DOM injection style. Hosts
+// list covers both the standard DataDome edge AND customer CNAMEs (e.g.
+// geo.ddc.paypal.com — PayPal's whitelabeled DataDome subdomain).
+const DATADOME_CAPTCHA_HOSTS = new Set((DATADOME_RUNTIME && DATADOME_RUNTIME.captcha_hosts) || ['geo.captcha-delivery.com']);
+const DATADOME_URL_PATTERNS = (DATADOME_RUNTIME && DATADOME_RUNTIME.captcha_hosts || ['geo.captcha-delivery.com']).map(
+  (h) => '*://' + h + '/captcha/*'
+);
+try {{
+  if (typeof browser !== 'undefined' && browser.webRequest && browser.webRequest.onBeforeRequest) {{
+    browser.webRequest.onBeforeRequest.addListener(
+      (details) => {{
+        try {{
+          if (!details || !details.url) return;
+          if (details.tabId === undefined || details.tabId < 0) return;
+          const url = new URL(details.url);
+          if (!DATADOME_CAPTCHA_HOSTS.has(url.hostname)) return;
+          if (url.pathname.indexOf('/captcha/') !== 0) return;
+          if (url.searchParams.get('t') !== 'fe') return;
+          const websiteURL = details.originUrl || details.documentUrl || '';
+          console.info('[ccpay datadome wr] caught', details.url.slice(0, 200), 'origin=' + websiteURL.slice(0, 120));
+          handleSolveDatadome(
+            {{ captchaUrl: details.url, websiteURL: websiteURL }},
+            {{ tab: {{ id: details.tabId, url: websiteURL }} }},
+          );
+        }} catch (e) {{
+          console.warn('[ccpay datadome wr] listener error', e && e.message || e);
+        }}
+      }},
+      {{ urls: DATADOME_URL_PATTERNS }},
+    );
+    console.info('[ccpay datadome] webRequest listener installed for', DATADOME_URL_PATTERNS);
+  }} else {{
+    console.warn('[ccpay datadome] webRequest API unavailable; falling back to DOM scan only');
+  }}
+}} catch (e) {{
+  console.warn('[ccpay datadome] failed to install webRequest listener', e && e.message || e);
+}}
+"""
+
+
+def _write_firefox_user_prefs(profile_dir: str, proxy_url: str, datadome_cfg: dict | None = None) -> None:
+    """Write checkout-only Firefox prefs into the fresh profile."""
+    # Fresh web-ext profiles can show Firefox first-run welcome/telemetry UI over Stripe.
+    prefs = {
+        "app.normandy.enabled": False,
+        "app.normandy.first_run": False,
+        "browser.aboutwelcome.didSeeFinalScreen": True,
+        "browser.shell.checkDefaultBrowser": False,
+        "browser.shell.skipDefaultBrowserCheckOnFirstRun": True,
+        "browser.aboutwelcome.enabled": False,
+        "browser.laterrun.enabled": False,
+        "browser.rights.3.shown": True,
+        "browser.startup.homepage": "about:blank",
+        "browser.startup.homepage_override.mstone": "ignore",
+        "browser.startup.page": 0,
+        "browser.uitour.enabled": False,
+        "datareporting.healthreport.service.enabled": False,
+        "datareporting.healthreport.uploadEnabled": False,
+        "datareporting.policy.dataSubmissionEnabled": False,
+        "datareporting.policy.dataSubmissionPolicyAcceptedVersion": 2,
+        "datareporting.policy.dataSubmissionPolicyBypassNotification": True,
+        "startup.homepage_welcome_url": "",
+        "startup.homepage_welcome_url.additional": "",
+        "toolkit.telemetry.enabled": False,
+        "toolkit.telemetry.reportingpolicy.firstRun": False,
+        "toolkit.telemetry.unified": False,
+        "trailhead.firstrun.didSeeAboutWelcome": True,
+    }
+    prefs.update(_firefox_proxy_prefs_from_url(proxy_url))
+    if isinstance(datadome_cfg, dict) and datadome_cfg.get("enabled"):
+        ua = str(datadome_cfg.get("user_agent") or "").strip()
+        if ua:
+            # CapSolver returns the datadome cookie bound to (UA, IP); Firefox must
+            # therefore present the same UA we send in the DatadomeSliderTask request.
+            prefs["general.useragent.override"] = ua
+            # resistFingerprinting forces Firefox's own UA back, which would defeat
+            # the override and immediately invalidate the solved cookie.
+            prefs["privacy.resistFingerprinting"] = False
+            # Auto-enable extensions in fresh profiles so cookie-API is available.
+            prefs["extensions.autoDisableScopes"] = 0
+            prefs["extensions.enabledScopes"] = 15
+    os.makedirs(profile_dir, exist_ok=True)
+    lines = [
+        f"user_pref({json.dumps(str(key))}, {json.dumps(value)});"
+        for key, value in sorted(prefs.items())
+    ]
+    with open(os.path.join(profile_dir, "user.js"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def _firefox_checkout_extension_gm_script() -> str:
+    """Return a Firefox WebExtension GM bridge that keeps SMS fetches out of page CORS."""
+    return """
+(() => {
+__CHECKOUT_DOCUMENT_GUARD__
+  const runtimeApi = typeof browser !== 'undefined' ? browser : chrome;
+  const send = (message) => Promise.resolve(runtimeApi.runtime.sendMessage(message));
+  window.GM_xmlhttpRequest = function (opts) {
+    const payload = {
+      method: opts && opts.method,
+      url: opts && opts.url,
+      headers: opts && opts.headers,
+      data: opts && opts.data
+    };
+    const fail = (err) => {
+      const statusText = String(err && err.message || err || 'GM_xmlhttpRequest failed');
+      console.warn('[ccpay userscript] GM_xmlhttpRequest extension bridge failed ' + statusText);
+      if (opts && opts.onerror) {
+        opts.onerror({ statusText });
+      }
+    };
+    send({ type: 'ccpay_gm_xmlhttpRequest', payload })
+      .then((resp) => opts && opts.onload && opts.onload(resp))
+      .catch(fail);
+  };
+  window.__ccpayFetchCheckoutSmsCode = function (payload) {
+    return send({ type: 'ccpay_fetch_checkout_sms_code', payload });
+  };
+  window.__ccpayGmXmlhttpRequestReady = true;
+  console.info('[ccpay userscript] Firefox extension GM bridge ready');
+})();
+""".replace("__CHECKOUT_DOCUMENT_GUARD__", _checkout_userscript_document_guard())
+
+
+def _firefox_checkout_completion_watcher_script() -> str:
+    """Return a small content script that reports the terminal ChatGPT redirect."""
+    return """
+(() => {
+  const host = String(location.hostname || '').toLowerCase();
+  if (host !== 'chatgpt.com' && host !== 'www.chatgpt.com') {
+    return;
+  }
+  if (window.__ccpayCheckoutCompletionReported) {
+    return;
+  }
+  window.__ccpayCheckoutCompletionReported = true;
+  const runtimeApi = typeof browser !== 'undefined' ? browser : chrome;
+  const report = () => {
+    runtimeApi.runtime.sendMessage({
+      type: 'ccpay_checkout_completed',
+      url: location.href,
+      title: document.title || ''
+    }).catch(() => {});
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', report, { once: true });
+    setTimeout(report, 1500);
+  } else {
+    report();
+  }
+})();
+"""
+
+
+def _firefox_neterror_refresh_config(browser_cfg: dict) -> dict:
+    """Build bounded Firefox network-error refresh settings for Stripe redirect pages."""
+    def bounded_int(name: str, default: int, minimum: int, maximum: int) -> int:
+        try:
+            value = int((browser_cfg or {}).get(name, default))
+        except Exception:
+            value = default
+        return max(minimum, min(value, maximum))
+
+    return {
+        "attempts": bounded_int("firefox_neterror_refresh_attempts", 3, 0, 10),
+        "delay_ms": bounded_int("firefox_neterror_refresh_delay_ms", 1500, 250, 30000),
+    }
+
+
+def _firefox_paypal_error_refresh_config(browser_cfg: dict) -> dict:
+    """Build bounded refresh settings for PayPal's static JS/ad-blocker error page."""
+    def bounded_int(name: str, default: int, minimum: int, maximum: int) -> int:
+        try:
+            value = int((browser_cfg or {}).get(name, default))
+        except Exception:
+            value = default
+        return max(minimum, min(value, maximum))
+
+    return {
+        "attempts": bounded_int("firefox_paypal_error_refresh_attempts", 3, 0, 10),
+        "delay_ms": bounded_int("firefox_paypal_error_refresh_delay_ms", 1500, 250, 30000),
+    }
+
+
+def _firefox_paypal_generic_error_restart_attempts(browser_cfg: dict) -> int:
+    """Bound Firefox relaunches for PayPal genericError pages so retries cannot loop forever."""
+    try:
+        value = int((browser_cfg or {}).get("firefox_paypal_generic_error_restart_attempts", 2))
+    except Exception:
+        value = 2
+    return max(0, min(value, 5))
+
+
+def _firefox_paypal_refresh_watcher_script(refresh_config: dict | None = None) -> str:
+    """Return a content script for PayPal static error pages and terminal genericError pages."""
+    return f"""
+(() => {{
+  const REFRESH_CONFIG = {json.dumps(refresh_config or {"attempts": 3, "delay_ms": 1500}, ensure_ascii=True)};
+  const ERROR_TEXT = 'Please enable JS and disable any ad blocker';
+  const runtimeApi = typeof browser !== 'undefined' ? browser : chrome;
+
+  function isPaypalTopPage() {{
+    if (window.top !== window) {{
+      return false;
+    }}
+    const host = String(location.hostname || '').toLowerCase();
+    return host === 'paypal.com' || host === 'www.paypal.com';
+  }}
+
+  function checkGenericErrorAndRestart() {{
+    if (!isPaypalTopPage()) {{
+      return false;
+    }}
+    const bodyText = String(document.body && document.body.innerText || '');
+    const path = String(location.pathname || '');
+    const isGenericErrorUrl = /\\/checkoutweb\\/genericError/i.test(path);
+    const isGenericErrorText = /Sorry,\\s*something went wrong\\.\\s*Please try again\\./i.test(bodyText)
+      && /Return to merchant/i.test(bodyText);
+    if (!isGenericErrorUrl && !isGenericErrorText) {{
+      return false;
+    }}
+    if (window.__ccpayPaypalGenericErrorReported) {{
+      return true;
+    }}
+    window.__ccpayPaypalGenericErrorReported = true;
+    console.warn('[ccpay userscript] PayPal checkoutweb/genericError; requesting Firefox relaunch');
+    Promise.resolve(runtimeApi.runtime.sendMessage({{
+      type: 'ccpay_checkout_restart_requested',
+      reason: 'paypal_generic_error',
+      url: location.href,
+      title: document.title || ''
+    }})).catch(() => {{}});
+    return true;
+  }}
+
+  function checkAndRefresh() {{
+    const attempts = Number(REFRESH_CONFIG.attempts || 0);
+    if (checkGenericErrorAndRestart()) {{
+      return;
+    }}
+    if (attempts <= 0 || !isPaypalTopPage()) {{
+      return;
+    }}
+    const bodyText = String(document.body && document.body.innerText || '');
+    if (!bodyText.includes(ERROR_TEXT)) {{
+      sessionStorage.removeItem('ccpay_paypal_error_refresh:' + location.pathname);
+      return;
+    }}
+    const key = 'ccpay_paypal_error_refresh:' + location.pathname;
+    const nextAttempt = Number(sessionStorage.getItem(key) || '0') + 1;
+    if (nextAttempt > attempts) {{
+      console.warn('[ccpay userscript] PayPal JS/ad-blocker refresh limit reached');
+      return;
+    }}
+    sessionStorage.setItem(key, String(nextAttempt));
+    const delayMs = Math.max(250, Number(REFRESH_CONFIG.delay_ms || 1500));
+    console.warn('[ccpay userscript] PayPal JS/ad-blocker page; refreshing ' + nextAttempt + '/' + attempts);
+    setTimeout(() => {{
+      location.reload();
+    }}, delayMs);
+  }}
+
+  if (document.readyState === 'loading') {{
+    document.addEventListener('DOMContentLoaded', checkAndRefresh, {{ once: true }});
+  }} else {{
+    checkAndRefresh();
+  }}
+  setTimeout(checkAndRefresh, 2000);
+  setTimeout(checkGenericErrorAndRestart, 4000);
+}})();
+"""
+
+
+def _firefox_checkout_extension_background(
+    runtime_config: dict,
+    connect_hosts: list[str],
+    completion_callback: dict | None = None,
+    neterror_refresh: dict | None = None,
+    datadome_cfg: dict | None = None,
+) -> str:
+    """Return a Firefox extension background script for allowed GM-style requests."""
+    allowed = sorted({str(host or "").strip().lower() for host in connect_hosts if str(host or "").strip()})
+    callback_url = str((completion_callback or {}).get("url") or "")
+    callback_token = str((completion_callback or {}).get("token") or "")
+    return f"""
+const ALLOWED_HOSTS = new Set({json.dumps(allowed, ensure_ascii=True)});
+const COMPLETION_CALLBACK_URL = {json.dumps(callback_url, ensure_ascii=True)};
+const COMPLETION_CALLBACK_TOKEN = {json.dumps(callback_token, ensure_ascii=True)};
+const NETERROR_REFRESH = {json.dumps(neterror_refresh or {"attempts": 3, "delay_ms": 1500}, ensure_ascii=True)};
+const STRIPE_REDIRECT_REFRESH_HOSTS = new Set(['pm-redirects.stripe.com']);
+const stripeRedirectRefreshAttempts = new Map();
+
+function firstAllowedCheckoutSmsCode(text, ignoredCodes = []) {{
+  const ignored = new Set((ignoredCodes || []).map((code) => String(code)));
+  const pattern = /(?<!\\d)(\\d{{6}})(?!\\d)/g;
+  let match;
+  while ((match = pattern.exec(String(text || ''))) !== null) {{
+    if (!ignored.has(match[1])) {{
+      return match[1];
+    }}
+  }}
+  return '';
+}}
+
+function assertAllowed(url) {{
+  const parsed = new URL(String(url || ''));
+  if (!ALLOWED_HOSTS.has(parsed.hostname.toLowerCase())) {{
+    throw new Error('GM_xmlhttpRequest host not allowed: ' + parsed.hostname);
+  }}
+  return parsed.toString();
+}}
+
+async function gmRequest(payload) {{
+  const url = assertAllowed(payload && payload.url);
+  const method = String(payload && payload.method || 'GET').toUpperCase();
+  const headers = payload && payload.headers && typeof payload.headers === 'object' ? payload.headers : {{}};
+  const resp = await fetch(url, {{
+    method,
+    headers,
+    body: method === 'GET' || method === 'HEAD' ? undefined : (payload && payload.data || undefined),
+    credentials: 'omit'
+  }});
+  const responseText = await resp.text();
+  const responseHeaders = Array.from(resp.headers.entries()).map(([key, value]) => key + ': ' + value).join('\\n');
+  return {{
+    status: resp.status,
+    statusText: resp.statusText,
+    responseText,
+    finalUrl: resp.url,
+    responseHeaders
+  }};
+}}
+
+async function fetchCheckoutSmsCode(payload) {{
+  const ignored = (payload && (payload.ignored_codes || payload.ignoredCodes) || [])
+    .map((code) => String(code))
+    .filter((code) => /^\\d{{6}}$/.test(code));
+  try {{
+    const resp = await gmRequest({{ method: 'GET', url: payload && payload.url }});
+    const code = firstAllowedCheckoutSmsCode(resp.responseText, ignored);
+    return {{ ok: Boolean(code), code, status: resp.status, text: resp.responseText.slice(0, 500) }};
+  }} catch (err) {{
+    return {{ ok: false, code: '', error: String(err && err.message || err).slice(0, 300) }};
+  }}
+}}
+
+async function notifyCheckoutCompleted(message, sender) {{
+  if (!COMPLETION_CALLBACK_URL || !COMPLETION_CALLBACK_TOKEN) {{
+    return {{ ok: false, skipped: true }};
+  }}
+  const url = new URL(COMPLETION_CALLBACK_URL);
+  url.searchParams.set('token', COMPLETION_CALLBACK_TOKEN);
+  url.searchParams.set('url', String(message && message.url || ''));
+  await fetch(url.toString(), {{ method: 'POST', credentials: 'omit' }});
+  if (sender && sender.tab && sender.tab.windowId !== undefined) {{
+    try {{
+      await browser.windows.remove(sender.tab.windowId);
+    }} catch (err) {{
+      try {{
+        await browser.tabs.remove(sender.tab.id);
+      }} catch (_err) {{}}
+    }}
+  }}
+  return {{ ok: true }};
+}}
+
+async function notifyCheckoutRestartRequested(message, sender) {{
+  if (!COMPLETION_CALLBACK_URL || !COMPLETION_CALLBACK_TOKEN) {{
+    return {{ ok: false, skipped: true }};
+  }}
+  const url = new URL(COMPLETION_CALLBACK_URL);
+  url.pathname = '/restart';
+  url.searchParams.set('token', COMPLETION_CALLBACK_TOKEN);
+  url.searchParams.set('url', String(message && message.url || ''));
+  url.searchParams.set('reason', String(message && message.reason || 'checkout_restart_requested'));
+  await fetch(url.toString(), {{ method: 'POST', credentials: 'omit' }});
+  if (sender && sender.tab && sender.tab.windowId !== undefined) {{
+    try {{
+      await browser.windows.remove(sender.tab.windowId);
+    }} catch (err) {{
+      try {{
+        await browser.tabs.remove(sender.tab.id);
+      }} catch (_err) {{}}
+    }}
+  }}
+  return {{ ok: true }};
+}}
+
+function shouldRefreshStripeRedirectError(details) {{
+  if (!details || details.frameId !== 0 || details.tabId === undefined || details.tabId < 0) {{
+    return false;
+  }}
+  if (Number(NETERROR_REFRESH.attempts || 0) <= 0) {{
+    return false;
+  }}
+  const error = String(details.error || '').toUpperCase();
+  if (error.includes('ABORT')) {{
+    return false;
+  }}
+  try {{
+    const parsed = new URL(String(details.url || ''));
+    return STRIPE_REDIRECT_REFRESH_HOSTS.has(parsed.hostname.toLowerCase());
+  }} catch (_err) {{
+    return false;
+  }}
+}}
+
+function scheduleStripeRedirectRefresh(details) {{
+  if (!shouldRefreshStripeRedirectError(details)) {{
+    return;
+  }}
+  const key = String(details.tabId) + ':' + String(details.url || '');
+  const nextAttempt = Number(stripeRedirectRefreshAttempts.get(key) || 0) + 1;
+  const maxAttempts = Number(NETERROR_REFRESH.attempts || 0);
+  if (nextAttempt > maxAttempts) {{
+    console.warn('[ccpay userscript] Stripe redirect neterror refresh limit reached');
+    return;
+  }}
+  stripeRedirectRefreshAttempts.set(key, nextAttempt);
+  const delayMs = Math.max(250, Number(NETERROR_REFRESH.delay_ms || 1500));
+  console.warn('[ccpay userscript] Stripe redirect neterror; refreshing page ' + nextAttempt + '/' + maxAttempts);
+  setTimeout(async () => {{
+    try {{
+      await browser.tabs.reload(details.tabId, {{ bypassCache: true }});
+    }} catch (err) {{
+      try {{
+        await browser.tabs.update(details.tabId, {{ url: details.url }});
+      }} catch (_err) {{}}
+    }}
+  }}, delayMs);
+}}
+
+if (browser.webNavigation && browser.webNavigation.onErrorOccurred) {{
+  // Firefox network error pages are internal pages; background navigation events can still see them.
+  browser.webNavigation.onErrorOccurred.addListener(scheduleStripeRedirectRefresh, {{
+    url: [{{ hostEquals: 'pm-redirects.stripe.com' }}]
+  }});
+}}
+
+browser.runtime.onMessage.addListener((message, sender) => {{
+  if (!message || message.type === undefined) {{
+    return undefined;
+  }}
+  if (message.type === 'ccpay_gm_xmlhttpRequest') {{
+    return gmRequest(message.payload || {{}});
+  }}
+  if (message.type === 'ccpay_fetch_checkout_sms_code') {{
+    return fetchCheckoutSmsCode(message.payload || {{}});
+  }}
+  if (message.type === 'ccpay_checkout_completed') {{
+    return notifyCheckoutCompleted(message, sender);
+  }}
+  if (message.type === 'ccpay_checkout_restart_requested') {{
+    return notifyCheckoutRestartRequested(message, sender);
+  }}
+  if (message.type === 'ccpay_solve_datadome' && typeof handleSolveDatadome === 'function') {{
+    return handleSolveDatadome(message, sender);
+  }}
+  return undefined;
+}});
+
+void {json.dumps(runtime_config, ensure_ascii=True)};
+{_firefox_datadome_background_module(datadome_cfg) if (isinstance(datadome_cfg, dict) and datadome_cfg.get("enabled")) else ""}
+"""
+
+
+def _write_firefox_checkout_extension(
+    cfg: dict,
+    profile_dir: str,
+    completion_callback: dict | None = None,
+) -> str:
+    """Create a temporary Firefox extension that injects the checkout userscript."""
+    collector = _CheckoutUserscriptCollector()
+    bundle = _install_checkout_userscript(collector, cfg)
+    extension_dir = os.path.join(profile_dir, "ccpay_firefox_checkout_extension")
+    os.makedirs(extension_dir, exist_ok=True)
+    runtime_config = (bundle or {}).get("runtime_config") if isinstance(bundle, dict) else {}
+    browser_cfg = (bundle or {}).get("browser_cfg") if isinstance(bundle, dict) else {}
+    connect_hosts = list((browser_cfg or {}).get("user_script_connect_hosts") or [])
+    for host in (runtime_config or {}).get("connect_hosts") or []:
+        connect_hosts.append(host)
+    connect_hosts = sorted({str(host or "").strip().lower() for host in connect_hosts if str(host or "").strip()})
+    checkout_hosts = [
+        "pay.openai.com",
+        "checkout.stripe.com",
+        "paypal.com",
+        "www.paypal.com",
+    ]
+    completion_hosts = ["chatgpt.com", "www.chatgpt.com"]
+    datadome_cfg = _capsolver_datadome_runtime(cfg)
+    datadome_extra_perms: set[str] = set()
+    datadome_target_hosts: list[str] = []
+    datadome_captcha_hosts: list[str] = []
+    if datadome_cfg:
+        datadome_target_hosts = list(datadome_cfg.get("target_hosts") or [])
+        datadome_captcha_hosts = list(datadome_cfg.get("captcha_hosts") or [])
+        datadome_extra_perms = {
+            "cookies",
+            "webRequest",
+            "*://api.capsolver.com/*",
+        }
+        for host in datadome_captcha_hosts:
+            datadome_extra_perms.add(f"*://{host}/*")
+        for host in datadome_target_hosts:
+            datadome_extra_perms.add(f"*://{host}/*")
+            datadome_extra_perms.add(f"*://*.{host}/*")
+    permissions = sorted(
+        {f"*://{host}/*" for host in checkout_hosts + completion_hosts + connect_hosts}
+        | {"*://pm-redirects.stripe.com/*", "http://127.0.0.1/*", "http://localhost/*", "tabs", "webNavigation"}
+        | datadome_extra_perms
+    )
+    content_scripts = [{
+        "matches": [f"*://{host}/*" for host in checkout_hosts],
+        "js": ["gm_xmlhttp_request.js", "checkout_userscript.js"],
+        "run_at": "document_start",
+        "all_frames": False,
+    }, {
+        "matches": ["*://paypal.com/*", "*://www.paypal.com/*"],
+        "js": ["paypal_refresh_watcher.js"],
+        "run_at": "document_idle",
+        "all_frames": False,
+    }, {
+        "matches": [f"*://{host}/*" for host in completion_hosts],
+        "js": ["completion_watcher.js"],
+        "run_at": "document_start",
+        "all_frames": False,
+    }]
+    if datadome_cfg:
+        # The slider iframe loads from a DataDome edge host (or customer CNAME
+        # like geo.ddc.paypal.com); inject in all frames so we can also see the
+        # iframe URL with its one-time `s=` token if webRequest somehow misses.
+        datadome_matches = sorted({
+            *[f"*://{host}/*" for host in datadome_target_hosts],
+            *[f"*://*.{host}/*" for host in datadome_target_hosts],
+            *[f"*://{host}/*" for host in datadome_captcha_hosts],
+        })
+        content_scripts.append({
+            "matches": datadome_matches,
+            "js": ["datadome_content.js"],
+            "run_at": "document_start",
+            "all_frames": True,
+        })
+    manifest = {
+        "manifest_version": 2,
+        "name": "CCPay Checkout Helper",
+        "version": "1.0.0",
+        "permissions": permissions,
+        "background": {"scripts": ["background.js"]},
+        "content_scripts": content_scripts,
+        "browser_specific_settings": {
+            "gecko": {"id": "ccpay-checkout-helper@local"}
+        },
+    }
+    with open(os.path.join(extension_dir, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+    with open(os.path.join(extension_dir, "gm_xmlhttp_request.js"), "w", encoding="utf-8") as f:
+        f.write(_firefox_checkout_extension_gm_script())
+    with open(os.path.join(extension_dir, "background.js"), "w", encoding="utf-8") as f:
+        f.write(_firefox_checkout_extension_background(
+            runtime_config or {},
+            connect_hosts,
+            completion_callback,
+            _firefox_neterror_refresh_config(browser_cfg or {}),
+            datadome_cfg=datadome_cfg or None,
+        ))
+    with open(os.path.join(extension_dir, "paypal_refresh_watcher.js"), "w", encoding="utf-8") as f:
+        f.write(_firefox_paypal_refresh_watcher_script(_firefox_paypal_error_refresh_config(browser_cfg or {})))
+    with open(os.path.join(extension_dir, "completion_watcher.js"), "w", encoding="utf-8") as f:
+        f.write(_firefox_checkout_completion_watcher_script())
+    with open(os.path.join(extension_dir, "checkout_userscript.js"), "w", encoding="utf-8") as f:
+        f.write((bundle or {}).get("wrapped_script") or "")
+    if datadome_cfg:
+        with open(os.path.join(extension_dir, "datadome_content.js"), "w", encoding="utf-8") as f:
+            f.write(_firefox_datadome_content_script(datadome_captcha_hosts))
+    return extension_dir
+
+
+def _firefox_binary_from_cfg(browser_cfg: dict) -> str:
+    """Resolve the Firefox binary path without depending on macOS app launching."""
+    configured = str((browser_cfg or {}).get("firefox_binary") or os.environ.get("PAYPAL_FIREFOX_BINARY") or "").strip()
+    if configured:
+        return os.path.abspath(os.path.expanduser(configured))
+    for candidate in (
+        shutil.which("firefox"),
+        "/Applications/Firefox.app/Contents/MacOS/firefox",
+    ):
+        if candidate and os.path.exists(candidate):
+            return candidate
+    raise RuntimeError("找不到 Firefox，可先安装 /Applications/Firefox.app 或配置 paypal_browser.firefox_binary")
+
+
+def _firefox_web_ext_command(browser_cfg: dict) -> list[str]:
+    """Resolve the web-ext command used to load the temporary Firefox extension."""
+    configured = str((browser_cfg or {}).get("firefox_web_ext_command") or os.environ.get("PAYPAL_FIREFOX_WEB_EXT_COMMAND") or "").strip()
+    if configured:
+        return shlex.split(configured)
+    found = shutil.which("web-ext")
+    if found:
+        return [found]
+    for candidate in ("/opt/homebrew/bin/web-ext", "/usr/local/bin/web-ext"):
+        if os.path.exists(candidate):
+            return [candidate]
+    npx = shutil.which("npx")
+    if npx:
+        return [npx, "-y", "web-ext"]
+    for candidate in ("/opt/homebrew/bin/npx", "/usr/local/bin/npx"):
+        if os.path.exists(candidate):
+            return [candidate, "-y", "web-ext"]
+    raise RuntimeError("找不到 web-ext/npx，无法给 Firefox 自动注入 checkout 脚本")
+
+
+def _start_firefox_checkout_completion_server() -> tuple[object, dict, dict]:
+    """Start a loopback callback used by the Firefox extension to report completion."""
+    token = uuid.uuid4().hex
+    completed = threading.Event()
+    state = {
+        "completed": False,
+        "restart_requested": False,
+        "url": "",
+        "restart_url": "",
+        "restart_reason": "",
+        "token": token,
+        "event": completed,
+    }
+
+    class _CompletionHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _fmt, *_args):
+            return
+
+        def _write_json(self, status: int, payload: dict):
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            parsed_path = urllib.parse.urlsplit(self.path)
+            if parsed_path.path not in {"/complete", "/restart"}:
+                self._write_json(404, {"ok": False, "error": "not_found"})
+                return
+
+            query = urllib.parse.parse_qs(parsed_path.query)
+            if (query.get("token") or [""])[0] != token:
+                self._write_json(403, {"ok": False, "error": "bad_token"})
+                return
+
+            if parsed_path.path == "/restart":
+                restart_url = (query.get("url") or [""])[0]
+                parsed_restart = urllib.parse.urlsplit(restart_url)
+                if (parsed_restart.hostname or "").lower() not in {"paypal.com", "www.paypal.com"}:
+                    self._write_json(400, {"ok": False, "error": "unexpected_restart_host"})
+                    return
+
+                state["restart_requested"] = True
+                state["restart_url"] = restart_url
+                state["restart_reason"] = (query.get("reason") or ["checkout_restart_requested"])[0]
+                completed.set()
+                self._write_json(200, {"ok": True})
+                return
+
+            completion_url = (query.get("url") or ["https://chatgpt.com/"])[0] or "https://chatgpt.com/"
+            parsed_completion = urllib.parse.urlsplit(completion_url)
+            # Only the terminal ChatGPT redirect should be allowed to mark this run as paid.
+            if (parsed_completion.hostname or "").lower() not in {"chatgpt.com", "www.chatgpt.com"}:
+                self._write_json(400, {"ok": False, "error": "unexpected_completion_host"})
+                return
+
+            state["completed"] = True
+            state["url"] = completion_url
+            completed.set()
+            self._write_json(200, {"ok": True})
+
+    class _CompletionServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    httpd = _CompletionServer(("127.0.0.1", 0), _CompletionHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    port = int(httpd.server_address[1])
+    callback = {
+        "url": f"http://127.0.0.1:{port}/complete",
+        "token": token,
+    }
+    state["server_thread"] = thread
+    return httpd, state, callback
+
+
+def _stop_firefox_checkout_process(proc, log_path: str, wait_timeout: float = 5.0) -> None:
+    """Stop the web-ext process group so the checkout-only Firefox app exits from the Dock."""
+    if proc is None:
+        return
+
+    try:
+        proc.wait(timeout=wait_timeout)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    except Exception as exc:
+        _log(f"      [Browser] Firefox 退出等待失败，准备强制收尾: {exc}")
+
+    pid = getattr(proc, "pid", None)
+    try:
+        if pid:
+            # Popen uses start_new_session=True, so killing the process group targets only this run.
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+        else:
+            terminate = getattr(proc, "terminate", None)
+            if callable(terminate):
+                terminate()
+        _log(f"      [Browser] 已请求退出 Firefox checkout 进程，日志: {log_path}")
+    except Exception as exc:
+        terminate = getattr(proc, "terminate", None)
+        if callable(terminate):
+            try:
+                terminate()
+                _log(f"      [Browser] 已回退 terminate Firefox checkout 进程，日志: {log_path}")
+            except Exception as term_exc:
+                _log(f"      [Browser] Firefox checkout 进程收尾失败: {term_exc} ({exc})")
+        else:
+            _log(f"      [Browser] Firefox checkout 进程收尾失败: {exc}")
+
+    try:
+        proc.wait(timeout=3)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    except Exception:
+        return
+
+    try:
+        if pid:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        else:
+            kill = getattr(proc, "kill", None)
+            if callable(kill):
+                kill()
+        _log(f"      [Browser] 已强制结束 Firefox checkout 进程，日志: {log_path}")
+    except Exception as exc:
+        kill = getattr(proc, "kill", None)
+        if callable(kill):
+            try:
+                kill()
+            except Exception:
+                pass
+        _log(f"      [Browser] Firefox checkout 强制收尾异常: {exc}")
+
+
+def _open_checkout_url_in_firefox(
+    checkout_url: str,
+    cfg: dict,
+    proxy_url: str = "",
+) -> dict:
+    """Open checkout in native Firefox with a temporary extension injecting the helper script."""
+    checkout_url = str(checkout_url or "").strip()
+    if not checkout_url.startswith(("https://", "http://")):
+        raise RuntimeError("checkout 长链接为空或格式不正确")
+    browser_cfg = cfg.get("paypal_browser") if isinstance(cfg.get("paypal_browser"), dict) else {}
+    keep_open = browser_cfg.get("open_keep_alive", True) is not False
+    firefox_binary = _firefox_binary_from_cfg(browser_cfg)
+    restart_limit = _firefox_paypal_generic_error_restart_attempts(browser_cfg) if keep_open else 0
+    restart_count = 0
+
+    datadome_cfg = _capsolver_datadome_runtime(cfg)
+    if datadome_cfg:
+        _log(
+            "      [Browser] CapSolver DataDome 自动求解已启用 "
+            f"(ua={(datadome_cfg.get('user_agent') or '')[:32]}..., "
+            f"max_retries={datadome_cfg.get('max_retries')})"
+        )
+
+    while True:
+        profile_dir = _checkout_open_profile_dir(browser_cfg, checkout_url)
+        _log("      [Browser] 启动 Firefox 打开 PayPal checkout 长链接 ...")
+        if restart_count:
+            _log(f"      [Browser] Firefox PayPal 错误页后重开: attempt={restart_count + 1}")
+        _log(f"      [Browser] profile={profile_dir}")
+        _log(f"      [Browser] firefox={firefox_binary}")
+        os.makedirs(profile_dir, exist_ok=True)
+        _write_firefox_user_prefs(profile_dir, proxy_url, datadome_cfg=datadome_cfg or None)
+        if proxy_url:
+            _log(f"      [Browser] Firefox proxy={proxy_url}")
+
+        completion_server = None
+        completion_state = None
+        completion_callback = None
+        if keep_open:
+            completion_server, completion_state, completion_callback = _start_firefox_checkout_completion_server()
+        extension_dir = _write_firefox_checkout_extension(cfg, profile_dir, completion_callback=completion_callback)
+        _log(f"      [Browser] Firefox extension={extension_dir}")
+        cmd = (
+            _firefox_web_ext_command(browser_cfg)
+            + [
+                "run",
+                "--source-dir", extension_dir,
+                "--firefox", firefox_binary,
+                "--firefox-profile", profile_dir,
+                "--keep-profile-changes",
+                "--start-url", checkout_url,
+            ]
+        )
+        log_path = os.path.join(profile_dir, "web-ext.log")
+        _log(f"      [Browser] 打开长链接: {checkout_url[:120]}")
+        restart_requested = False
+        try:
+            with open(log_path, "ab") as log_file:
+                proc = subprocess.Popen(cmd, stdout=log_file, stderr=log_file, start_new_session=True)
+            _log(f"      [Browser] Firefox pid={getattr(proc, 'pid', '?')} web-ext-log={log_path}")
+            if keep_open:
+                _log("      [Browser] Firefox 将保持打开；跳回 ChatGPT 后会自动关闭并标记完成")
+                completion_event = completion_state.get("event") if completion_state else None
+                while True:
+                    if completion_event is not None and completion_event.wait(timeout=1):
+                        if (completion_state or {}).get("completed"):
+                            completed_url = str((completion_state or {}).get("url") or "https://chatgpt.com/")
+                            _log(f"      [Browser] Firefox 已跳转 ChatGPT，判定支付完成: {completed_url[:260]}")
+                            _stop_firefox_checkout_process(proc, log_path)
+                            result = {
+                                "state": "checkout_completed",
+                                "browser": "firefox",
+                                "url": completed_url,
+                                "input_url": checkout_url,
+                                "profile": profile_dir,
+                                "extension": extension_dir,
+                                "web_ext_log": log_path,
+                            }
+                            if restart_count:
+                                result["restart_count"] = restart_count
+                            return result
+
+                        if (completion_state or {}).get("restart_requested"):
+                            restart_requested = True
+                            restart_url = str((completion_state or {}).get("restart_url") or "")
+                            restart_reason = str((completion_state or {}).get("restart_reason") or "checkout_restart_requested")
+                            _log(
+                                "      [Browser] Firefox 检测到 PayPal 错误页，关闭并准备重开: "
+                                f"reason={restart_reason} url={restart_url[:260]}"
+                            )
+                            _stop_firefox_checkout_process(proc, log_path)
+                            if restart_count >= restart_limit:
+                                raise RuntimeError(
+                                    f"PayPal checkout 错误页反复出现，已达到 Firefox 重开上限 {restart_limit}"
+                                )
+                            restart_count += 1
+                            _log(f"      [Browser] 重新发起 Firefox checkout 流程 ({restart_count}/{restart_limit})")
+                            break
+
+                    poll = getattr(proc, "poll", None)
+                    exit_code = poll() if callable(poll) else getattr(proc, "returncode", None)
+                    if exit_code is not None:
+                        if exit_code not in (0, None):
+                            raise RuntimeError(f"Firefox checkout 窗口异常退出 (exit={exit_code})，日志: {log_path}")
+                        break
+            else:
+                time.sleep(2)
+                if getattr(proc, "returncode", None) not in (None, 0):
+                    raise RuntimeError(f"Firefox checkout 启动失败 (exit={proc.returncode})，日志: {log_path}")
+            if restart_requested:
+                continue
+            result = {
+                "state": "checkout_opened",
+                "browser": "firefox",
+                "url": checkout_url,
+                "input_url": checkout_url,
+                "profile": profile_dir,
+                "extension": extension_dir,
+                "web_ext_log": log_path,
+            }
+            if restart_count:
+                result["restart_count"] = restart_count
+            return result
+        finally:
+            if completion_server is not None:
+                completion_server.shutdown()
+                completion_server.server_close()
+
+
+def _open_checkout_url_in_configured_browser(
+    checkout_url: str,
+    cfg: dict,
+    proxy_url: str = "",
+) -> dict:
+    """Dispatch checkout opening to the configured visible browser."""
+    browser_cfg = cfg.get("paypal_browser") if isinstance(cfg.get("paypal_browser"), dict) else {}
+    browser_name = str(
+        browser_cfg.get("open_browser")
+        or browser_cfg.get("browser")
+        or browser_cfg.get("open_with")
+        or "camoufox"
+    ).strip().lower()
+    if browser_name in {"firefox", "native_firefox"}:
+        return _open_checkout_url_in_firefox(checkout_url, cfg, proxy_url=proxy_url)
+    if browser_name in {"camoufox", "browser", "playwright", ""}:
+        return _open_checkout_url_in_camoufox(checkout_url, cfg, proxy_url=proxy_url)
+    raise RuntimeError(f"不支持的 PayPal checkout 浏览器: {browser_name}")
+
+
+def _open_checkout_url_in_camoufox(
+    checkout_url: str,
+    cfg: dict,
+    proxy_url: str = "",
+) -> dict:
+    """Open a hosted checkout/PayPal link in Camoufox and stop there."""
+    checkout_url = str(checkout_url or "").strip()
+    if not checkout_url.startswith(("https://", "http://")):
+        raise RuntimeError("checkout 长链接为空或格式不正确")
+
+    browser_cfg = cfg.get("paypal_browser") if isinstance(cfg.get("paypal_browser"), dict) else {}
+    goto_timeout = int(browser_cfg.get("open_timeout_ms", 60000) or 60000)
+    screenshot_path = str(browser_cfg.get("open_screenshot_path") or "/tmp/paypal_checkout_open.png")
+    profile_dir = _checkout_open_profile_dir(browser_cfg, checkout_url)
+    headless = bool(browser_cfg.get("open_headless", False))
+    keep_open = browser_cfg.get("open_keep_alive", True) is not False
+
+    _log("      [Browser] 启动 Camoufox 打开 PayPal checkout 长链接 ...")
+    _log(f"      [Browser] headless={'yes' if headless else 'no (visible)'}")
+    _log(f"      [Browser] profile={profile_dir}")
+    os.makedirs(profile_dir, exist_ok=True)
+    cf_proxy = _camoufox_proxy_from_url(proxy_url)
+    wait_until = _checkout_open_wait_until(browser_cfg, bool(cf_proxy))
+
+    from camoufox.sync_api import Camoufox
+    from browserforge.fingerprints import Screen
+
+    def _run_with_geoip(geoip_enabled: bool) -> dict:
+        with Camoufox(
+            headless=headless,
+            humanize=False,
+            persistent_context=True,
+            user_data_dir=profile_dir,
+            os="windows",
+            screen=Screen(max_width=1920, max_height=1080),
+            proxy=cf_proxy,
+            geoip=geoip_enabled,
+            locale="en-US",
+        ) as ctx:
+            userscript_bundle = _install_checkout_userscript(ctx, cfg)
+            ctx_on = getattr(ctx, "on", None)
+            if callable(ctx_on):
+                try:
+                    def _on_checkout_context_page(new_page):
+                        _log(f"      [Browser] context 新页面: {str(getattr(new_page, 'url', '') or '')[:300]}")
+                        _install_checkout_page_diagnostics(new_page)
+                        state = _checkout_page_runtime_state(new_page)
+                        _log_checkout_runtime_state(0, len(list(getattr(ctx, "pages", []) or [])) or 1, state)
+                        _maybe_reinject_checkout_userscript(new_page, userscript_bundle, state, "context-page")
+
+                    ctx_on("page", _on_checkout_context_page)
+                except Exception:
+                    pass
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            _install_checkout_page_diagnostics(page)
+            _log(f"      [Browser] 打开长链接: {checkout_url[:120]} (wait_until={wait_until})")
+            try:
+                page.goto(checkout_url, wait_until=wait_until, timeout=goto_timeout)
+            except Exception as e:
+                signal = _checkout_document_signal(page)
+                if _checkout_document_has_content(signal):
+                    _log(
+                        "      [Browser] 导航超时但页面已有 DOM，继续交给 checkout script: "
+                        f"ready={signal.get('readyState')} text={signal.get('bodyTextLength')} "
+                        f"children={signal.get('bodyChildCount')}"
+                    )
+                else:
+                    _safe_screenshot(page, screenshot_path)
+                    _log(
+                        "      [Browser] checkout 页面空白，通常是代理未连通或目标站点连接超时: "
+                        f"url={signal.get('url') or getattr(page, 'url', '')} error={e}"
+                    )
+                    raise RuntimeError(f"checkout 页面空白，代理未连通或页面主文档未加载: {e}") from e
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
+            _log(f"      [Browser] 当前 URL: {page.url[:120]}")
+            if userscript_bundle:
+                _wait_for_checkout_userscript_start(page, browser_cfg)
+            _safe_screenshot(page, screenshot_path)
+            _log(f"      [Browser] 截图: {screenshot_path}")
+            if keep_open:
+                _log("      [Browser] 浏览器将保持打开；手动关闭窗口后流程结束")
+                completion = _wait_for_camoufox_close(ctx, userscript_bundle)
+                if completion:
+                    return {
+                        "state": completion.get("state", "checkout_completed"),
+                        "url": completion.get("url") or page.url or checkout_url,
+                        "input_url": checkout_url,
+                        "screenshot": screenshot_path,
+                    }
+            return {
+                "state": "checkout_opened",
+                "url": page.url or checkout_url,
+                "input_url": checkout_url,
+                "screenshot": screenshot_path,
+            }
+
+    if "open_geoip" in browser_cfg:
+        geoip_enabled = browser_cfg.get("open_geoip") is not False
+    else:
+        # Camoufox's startup geoip probe can fail on authenticated Webshare proxies
+        # even when the proxy itself works. With an explicit proxy we already know
+        # the intended region, so skip the pre-probe instead of retrying in-process.
+        geoip_enabled = not bool(cf_proxy)
+        if cf_proxy:
+            _log("      [Browser] 检测到显式代理，默认 geoip=false，跳过 Camoufox 启动前 IP 预探测")
+    return _run_with_geoip(geoip_enabled)
+
+
 def _fetch_outlook_login_otp(
     target_email: str,
     timeout: int = 180,
     issued_after: float | None = None,
     proxy_url: str = "",
+    ignored_codes: set[str] | None = None,
 ) -> tuple[str, bool]:
     """Use the selected Outlook pool account for RT login OTP.
 
@@ -5278,7 +9441,22 @@ def _fetch_outlook_login_otp(
                 return "", True
             _log(f"      [RT-OTP] 走 Outlook 账号池取验证码: {email_key}")
             provider = OutlookOtpProvider(account, http_proxy=proxy_url)
-            return provider.wait_for_otp(target_email, timeout=timeout, issued_after=issued_after), True
+            try:
+                otp = provider.wait_for_otp(
+                    target_email,
+                    timeout=timeout,
+                    issued_after=issued_after,
+                    ignored_codes=ignored_codes,
+                )
+            except TypeError as e:
+                if "ignored_codes" not in str(e):
+                    raise
+                otp = provider.wait_for_otp(
+                    target_email,
+                    timeout=timeout,
+                    issued_after=issued_after,
+                )
+            return otp, True
         _log(f"      [RT-OTP] Outlook 已启用，但账号池未找到匹配邮箱: {email_key}")
         return "", True
     except TimeoutError:
@@ -5317,6 +9495,7 @@ def _fetch_openai_login_otp(
         timeout=timeout,
         issued_after=issued_after,
         proxy_url=proxy_url,
+        ignored_codes=ignored_codes,
     )
     if outlook_otp:
         return outlook_otp
@@ -5330,7 +9509,12 @@ def _fetch_openai_login_otp(
         return ""
     try:
         provider = CloudflareKVOtpProvider.from_env_or_secrets()
-        return provider.wait_for_otp(target_email, timeout=timeout, issued_after=issued_after)
+        return provider.wait_for_otp(
+            target_email,
+            timeout=timeout,
+            issued_after=issued_after,
+            ignored_codes=ignored_codes,
+        )
     except TimeoutError:
         _log(f"      [RT-OTP] CF KV 等 OTP 超时 {timeout}s")
         return ""
@@ -5351,11 +9535,15 @@ def _wait_for_webui_email_otp(
     if not base_url or not email_key:
         return ""
 
+    default_request_timeout = 20.0 if email_key.endswith("@icloud.com") else 10.0
     try:
-        request_timeout = float(os.getenv("WEBUI_EMAIL_OTP_HTTP_TIMEOUT", "25") or 25)
+        request_timeout = float(
+            os.getenv("WEBUI_EMAIL_OTP_HTTP_TIMEOUT", str(default_request_timeout))
+            or default_request_timeout
+        )
     except Exception:
-        request_timeout = 25.0
-    request_timeout = max(20.0, request_timeout)
+        request_timeout = default_request_timeout
+    request_timeout = max(default_request_timeout, request_timeout)
     ignored = {str(code).strip() for code in (ignored_codes or set()) if str(code).strip()}
     since = float(issued_after or time.time())
     deadline = time.time() + max(1, int(timeout or 180))
@@ -5393,6 +9581,24 @@ def _wait_for_webui_email_otp(
 
 
 _OPENAI_CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+_ICLOUD_EMAIL_OTP_DOMAINS = {"icloud.com", "me.com", "mac.com"}
+
+
+def _rt_external_add_phone_skip_enabled() -> bool:
+    """External pasted-email RT skips phone binding unless a manual phone pool exists."""
+    return (
+        _rt_env_flag("WEBUI_EXTERNAL_RT_SKIP_ADD_PHONE", "0")
+        or _rt_env_flag("WEBUI_EXTERNAL_RT_ONLY", "0")
+    )
+
+
+def _rt_icloud_otp_forced_for_email(email: str) -> bool:
+    email_key = str(email or "").strip().lower()
+    domain = email_key.rsplit("@", 1)[-1] if "@" in email_key else ""
+    return (
+        (os.getenv("WEBUI_EMAIL_OTP_SOURCE") or "").strip().lower() == "icloud"
+        and domain in _ICLOUD_EMAIL_OTP_DOMAINS
+    )
 
 
 def _resolve_codex_oauth_client_id(*values: str) -> str:
@@ -5478,6 +9684,49 @@ def _rt_is_auth_retry_error_page(page) -> bool:
         text,
         re.I,
     ))
+
+
+def _rt_is_auth_timeout_error_page(page) -> bool:
+    """Detect timeout-specific auth pages so they can retry forever instead of consuming the generic cap."""
+    url = (getattr(page, "url", "") or "").lower()
+    if not any(path in url for path in ("/log-in", "/email-verification", "/create-account")):
+        return False
+    try:
+        text = page.inner_text("body", timeout=1000)
+    except Exception:
+        text = ""
+    if not text:
+        return False
+    if re.search(
+        r"email_already_in_use|already_in_use|existing\s+account|"
+        r"邮箱.*(?:已注册|已存在|被使用)|账号.*已存在",
+        text,
+        re.I,
+    ):
+        return False
+    return bool(re.search(
+        r"operation\s+timed\s+out|timed\s+out|time\s*out|timeout|操作超时|页面.*超时",
+        text,
+        re.I,
+    ))
+
+
+def _rt_reopen_auth_after_timeout(page, auth_url: str, *, attempt: int) -> None:
+    """Recover when OpenAI's auth page times out but does not expose a usable retry button."""
+    try:
+        page.reload(wait_until="domcontentloaded", timeout=30000)
+        _log(f"      [RT] auth timeout 第 {attempt} 次：页面 reload 后继续")
+        time.sleep(2)
+        return
+    except Exception as reload_exc:
+        _log(f"      [RT] auth timeout 第 {attempt} 次：reload 失败 {str(reload_exc)[:100]}")
+    if auth_url:
+        try:
+            _goto_rt_authorize_with_retries(page, auth_url)
+            _log(f"      [RT] auth timeout 第 {attempt} 次：已重开 Codex authorize")
+            time.sleep(2)
+        except Exception as goto_exc:
+            _log(f"      [RT] auth timeout 第 {attempt} 次：重开 authorize 失败 {str(goto_exc)[:100]}")
 
 
 def _rt_is_email_verified_page(page) -> bool:
@@ -5581,8 +9830,49 @@ def _submit_rt_password(page, password: str, *, wait_timeout: int = 20000, log_f
         return "missing"
 
 
+def _rt_is_email_otp_challenge_page(page) -> bool:
+    """Detect an OpenAI email-code challenge without waiting for a fresh selector."""
+    cur = (getattr(page, "url", "") or "").lower()
+    if "/email-otp" in cur or "/email-verification" in cur or "passwordless" in cur:
+        return True
+    for sel in [
+        'input[autocomplete="one-time-code"]',
+        'input[inputmode="numeric"]',
+        'input[maxlength="1"][inputmode="numeric"]',
+    ]:
+        try:
+            item = page.query_selector(sel)
+            if item and (not hasattr(item, "is_visible") or item.is_visible()):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _rt_initial_email_otp_issued_after(
+    *,
+    identity_submit_ts: float,
+    credential_submit_ts: float,
+    credential_state: str,
+    email_otp_page: bool,
+) -> float:
+    """Choose the timestamp that actually triggered the first email OTP."""
+    identity_ts = float(identity_submit_ts or 0.0)
+    credential_ts = float(credential_submit_ts or 0.0)
+    if str(credential_state or "").strip().lower() == "submitted" and credential_ts:
+        return credential_ts
+    if email_otp_page and identity_ts:
+        return identity_ts
+    return credential_ts or identity_ts or time.time()
+
+
 def _rt_env_flag(name: str, default: str = "0") -> bool:
     return str(os.getenv(name, default) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _rt_no_phone_only_enabled() -> bool:
+    """Selected RT mode that must only use email login and email OTP."""
+    return _rt_env_flag("RT_EMAIL_ONLY_NO_PHONE", "0")
 
 
 def _rt_env_int(name: str, default: int) -> int:
@@ -5590,6 +9880,25 @@ def _rt_env_int(name: str, default: int) -> int:
         return int(os.getenv(name, str(default)) or default)
     except Exception:
         return default
+
+
+@contextmanager
+def _rt_temporary_env(updates: dict[str, str | None]):
+    """Temporarily set protocol-flow flags without leaking them to fallback paths."""
+    previous = {key: os.environ.get(key) for key in updates}
+    try:
+        for key, value in updates.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = str(value)
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def _rt_env_float(name: str, default: float) -> float:
@@ -5880,9 +10189,2067 @@ def _rt_e164_phone_number(phone_number: str, dial_code: str) -> str:
 def _rt_mask_phone(value: str) -> str:
     """Return a log-safe phone hint without exposing the full number."""
     digits = _rt_phone_digits(value)
-    if len(digits) <= 5:
+    if len(digits) <= 7:
         return "***"
-    return f"{digits[:3]}***{digits[-2:]}"
+    # Keep four trailing digits so adjacent pool numbers do not collapse to
+    # the same display value, e.g. 2164578054 vs 2166124854.
+    return f"{digits[:3]}***{digits[-4:]}"
+
+
+_USMS8_DEFAULT_API_TOKEN = "4CE04348066F1DC511DF73B68C1D"
+_USMS8_DEFAULT_BASE_URL = "https://us.sms8.net"
+_USMS8_DEFAULT_APP_ID = "912"
+_USMS8_DEFAULT_APP_NAME = "ChatGPT-OpenAI"
+_USMS8_DEFAULT_CATE_ID = "3"
+_USMS8_DEFAULT_BUY_TYPE = 1
+_USMS8_DEFAULT_BUY_NUM = 2
+_USMS8_DEFAULT_EXPIRY = 1
+_USMS8_DEFAULT_PREFIX = "1581"
+_USMS8_RANDOM_PREFIX_MARKER = "*"
+_RT_EMAIL_USMS8_STATE_KEY = "rt_email_usms8_reuse_state"
+_RT_USMS8_SUSPENDED_PREFIXES: set[str] = set()
+
+
+def _rt_raise_usms8_prefix_exhausted(message: str) -> None:
+    """Abort the whole worker process once every configured usms8 prefix is unsafe."""
+    text = str(message or "prefix 配置项已无可用前缀，停止本任务").strip()
+    _log(f"      [RT-USMS8-PROTOCOL] usms8_prefix_exhausted: {text}")
+    raise SystemExit("usms8_prefix_exhausted")
+
+
+def _rt_raise_manual_phone_otp_exhausted(message: str) -> None:
+    """Abort the whole worker process when the operator-provided phone pool is spent."""
+    text = str(message or "手动接码池已无可用手机号，停止本任务").strip()
+    _log(f"      [RT-MANUAL-PHONE] manual_phone_otp_exhausted: {text}")
+    raise SystemExit("manual_phone_otp_exhausted")
+
+
+def _rt_positive_int_value(value, default: int, *, minimum: int = 1) -> int:
+    """Parse operator-tuned env values without letting a typo break RT flow."""
+    try:
+        parsed = int(float(str(value if value not in (None, "") else default)))
+    except Exception:
+        parsed = int(default)
+    return max(int(minimum), parsed)
+
+
+def _rt_usms8_random_prefix_enabled(value: str = "") -> bool:
+    """Treat a literal '*' prefix as provider-random, meaning no prefix field is sent."""
+    return str(value or "").strip() == _USMS8_RANDOM_PREFIX_MARKER
+
+
+def _rt_usms8_prefix_values(value: str = "") -> list[int | None]:
+    """Parse usms8 prefixes; '*' keeps a placeholder so buy/create omits prefix."""
+    raw = str(value if value not in (None, "") else _USMS8_DEFAULT_PREFIX)
+    if _rt_usms8_random_prefix_enabled(raw):
+        return [None]
+    prefixes: list[int] = []
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        try:
+            prefixes.append(int(float(item)))
+        except Exception:
+            continue
+    if not prefixes:
+        prefixes.append(int(_USMS8_DEFAULT_PREFIX))
+    return prefixes
+
+
+class Usms8PhoneEntry:
+    """A single usms8 phone API line used only for the email RT add-phone branch."""
+
+    def __init__(
+        self,
+        *,
+        phone: str,
+        api_url: str = "",
+        api_id: str = "",
+        ordernum: str = "",
+        app_id: str = "",
+        country_label: str = "",
+        seen_codes=None,
+    ):
+        self.phone = str(phone or "").strip()
+        self.api_url = str(api_url or "").strip()
+        self.api_id = str(api_id or "").strip()
+        self.ordernum = str(ordernum or "").strip()
+        self.app_id = str(app_id or "").strip()
+        self.country_label = str(country_label or "").strip()
+        self.seen_codes = {str(code).strip() for code in (seen_codes or set()) if str(code).strip()}
+
+
+def _rt_usms8_success_reuse_limit() -> int:
+    return max(0, _rt_env_int("USMS8_REUSE_SUCCESS_LIMIT", 3))
+
+
+def _rt_usms8_success_count_from_state(raw: dict) -> int:
+    try:
+        return max(0, int(float(str((raw or {}).get("success_count") or 0))))
+    except Exception:
+        return 0
+
+
+def _rt_usms8_entry_payload(entry: Usms8PhoneEntry) -> dict:
+    """Serialize one usms8 phone entry into the DB-backed phone pool."""
+    return {
+        "phone": getattr(entry, "phone", ""),
+        "api_url": getattr(entry, "api_url", ""),
+        "api_id": getattr(entry, "api_id", ""),
+        "ordernum": getattr(entry, "ordernum", ""),
+        "app_id": getattr(entry, "app_id", ""),
+        "country_label": getattr(entry, "country_label", ""),
+        "seen_codes": sorted(getattr(entry, "seen_codes", set()) or []),
+    }
+
+
+def _rt_usms8_entry_slot(
+    entry: Usms8PhoneEntry,
+    *,
+    success_count: int = 0,
+    unusable: bool = False,
+    unusable_reason: str = "",
+) -> dict:
+    """Build one persisted pool slot with explicit unusable state."""
+    return {
+        "entry": _rt_usms8_entry_payload(entry),
+        "success_count": max(0, int(success_count or 0)),
+        "unusable": bool(unusable),
+        "unusable_reason": str(unusable_reason or "").strip(),
+        "updated_at": time.time(),
+    }
+
+
+def _rt_usms8_entry_from_state(raw: dict) -> Usms8PhoneEntry | None:
+    if not isinstance(raw, dict):
+        return None
+    data = raw.get("entry") if isinstance(raw.get("entry"), dict) else raw
+    phone = str(data.get("phone") or "").strip()
+    api_url = str(data.get("api_url") or "").strip()
+    if not phone or not api_url:
+        return None
+    return Usms8PhoneEntry(
+        phone=phone,
+        api_url=api_url,
+        api_id=str(data.get("api_id") or "").strip(),
+        ordernum=str(data.get("ordernum") or "").strip(),
+        app_id=str(data.get("app_id") or "").strip(),
+        country_label=str(data.get("country_label") or "").strip(),
+        seen_codes=data.get("seen_codes") or [],
+    )
+
+
+def _rt_usms8_pool_slots_from_state(raw: dict) -> list[dict]:
+    """Read the DB-backed usms8 pool, accepting the old single-entry shape."""
+    if not isinstance(raw, dict):
+        return []
+    raw_slots = raw.get("entries")
+    if not isinstance(raw_slots, list):
+        raw_slots = [raw] if raw.get("entry") else []
+    slots: list[dict] = []
+    for raw_slot in raw_slots:
+        if not isinstance(raw_slot, dict):
+            continue
+        entry = _rt_usms8_entry_from_state(raw_slot)
+        if not entry:
+            continue
+        slots.append(_rt_usms8_entry_slot(
+            entry,
+            success_count=_rt_usms8_success_count_from_state(raw_slot),
+            unusable=bool(raw_slot.get("unusable") or raw_slot.get("exhausted")),
+            unusable_reason=str(raw_slot.get("unusable_reason") or raw_slot.get("exhausted_reason") or "").strip(),
+        ))
+    return slots
+
+
+def _rt_usms8_pool_state(slots: list[dict], *, active_index: int = 0) -> dict:
+    """Persist the phone pool while mirroring the active slot for legacy readers/tests."""
+    clean_slots = _rt_usms8_pool_slots_from_state({"entries": slots})
+    if not clean_slots:
+        return {"entries": [], "active_index": 0, "updated_at": time.time()}
+    active_index = min(max(0, int(active_index or 0)), len(clean_slots) - 1)
+    active = clean_slots[active_index]
+    return {
+        "entry": dict(active.get("entry") or {}),
+        "success_count": _rt_usms8_success_count_from_state(active),
+        "unusable": bool(active.get("unusable")),
+        "unusable_reason": str(active.get("unusable_reason") or ""),
+        "entries": clean_slots,
+        "active_index": active_index,
+        "updated_at": time.time(),
+    }
+
+
+def _rt_save_email_usms8_pool(slots: list[dict], *, active_index: int = 0) -> None:
+    """Write the full usms8 phone pool into runtime_json in the project DB."""
+    try:
+        get_db().set_runtime_json(
+            _RT_EMAIL_USMS8_STATE_KEY,
+            _rt_usms8_pool_state(slots, active_index=active_index),
+        )
+    except Exception as exc:
+        _log(f"      [RT-USMS8] 保存复用号码池失败: {str(exc)[:120]}")
+
+
+def _rt_load_email_usms8_reuse_state() -> dict:
+    try:
+        state = get_db().get_runtime_json(_RT_EMAIL_USMS8_STATE_KEY, {}) or {}
+    except Exception as exc:
+        _log(f"      [RT-USMS8] 读取复用号码状态失败: {str(exc)[:120]}")
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _rt_pool_slot_is_usable(slot: dict) -> bool:
+    """Check whether a persisted usms8 slot can still be returned for add-phone."""
+    if not isinstance(slot, dict) or slot.get("unusable"):
+        return False
+    entry = _rt_usms8_entry_from_state(slot)
+    return bool(entry and _rt_usms8_success_count_from_state(slot) < _rt_usms8_success_reuse_limit())
+
+
+def _rt_usms8_ordernum_time(ordernum: str) -> datetime | None:
+    """Decode usms8 order numbers such as 260516231056... into local datetimes."""
+    match = re.match(r"^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})", str(ordernum or "").strip())
+    if not match:
+        return None
+    year, month, day, hour, minute, second = [int(part) for part in match.groups()]
+    try:
+        return datetime(2000 + year, month, day, hour, minute, second)
+    except Exception:
+        return None
+
+
+def _rt_usms8_since_time(since_text: str) -> datetime | None:
+    """Parse the operator-provided import cutoff timestamp."""
+    text = str(since_text or "").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"):
+        try:
+            return datetime.strptime(text, fmt)
+        except Exception:
+            continue
+    return None
+
+
+def _rt_append_email_usms8_entries_to_pool(
+    entries: list[Usms8PhoneEntry],
+    *,
+    prefer_first_new: bool = False,
+    reactivate_existing: bool = False,
+) -> int:
+    """Append imported usms8 numbers, optionally resetting confirmed-unused duplicates."""
+    raw = _rt_load_email_usms8_reuse_state()
+    slots = _rt_usms8_pool_slots_from_state(raw)
+    seen_keys: dict[str, int] = {}
+    for idx, slot in enumerate(slots):
+        entry = _rt_usms8_entry_from_state(slot)
+        if not entry:
+            continue
+        key = _rt_phone_digits(entry.phone) or getattr(entry, "api_url", "")
+        if key:
+            seen_keys[key] = idx
+
+    first_new_index = -1
+    first_changed_index = -1
+    changed_keys: set[str] = set()
+    imported = 0
+    for entry in entries or []:
+        if not entry:
+            continue
+        key = _rt_phone_digits(getattr(entry, "phone", "")) or getattr(entry, "api_url", "")
+        if not key:
+            continue
+        if key in seen_keys:
+            if reactivate_existing and key not in changed_keys:
+                # Manual historical imports mean the operator has confirmed these
+                # orders are unused, so reset stale unusable markers from old runs.
+                idx = seen_keys[key]
+                slots[idx] = _rt_usms8_entry_slot(entry, success_count=0)
+                if first_changed_index < 0:
+                    first_changed_index = idx
+                changed_keys.add(key)
+                imported += 1
+            continue
+        seen_keys[key] = len(slots)
+        if first_new_index < 0:
+            first_new_index = len(slots)
+        slots.append(_rt_usms8_entry_slot(entry, success_count=0))
+        imported += 1
+    if not imported:
+        return 0
+
+    try:
+        current_index = int(float(str(raw.get("active_index") or 0)))
+    except Exception:
+        current_index = 0
+    if prefer_first_new and first_new_index >= 0:
+        active_index = first_new_index
+    elif 0 <= current_index < len(slots) and _rt_pool_slot_is_usable(slots[current_index]):
+        active_index = current_index
+    elif first_changed_index >= 0:
+        active_index = first_changed_index
+    elif first_new_index >= 0:
+        active_index = first_new_index
+    else:
+        active_index = next((idx for idx, slot in enumerate(slots) if _rt_pool_slot_is_usable(slot)), 0)
+    _rt_save_email_usms8_pool(slots, active_index=active_index)
+    return imported
+
+
+def _rt_reactivate_email_usms8_pool_orders_since(since_text: str) -> int:
+    """Mark existing pool entries from the confirmed-unused usms8 order window usable again."""
+    since_dt = _rt_usms8_since_time(since_text)
+    if not since_dt:
+        return 0
+    raw = _rt_load_email_usms8_reuse_state()
+    slots = _rt_usms8_pool_slots_from_state(raw)
+    first_matching_index = -1
+    first_changed_index = -1
+    changed = 0
+    for idx, slot in enumerate(slots):
+        entry = _rt_usms8_entry_from_state(slot)
+        order_dt = _rt_usms8_ordernum_time(getattr(entry, "ordernum", "") if entry else "")
+        if not entry or not order_dt or order_dt < since_dt:
+            continue
+        if first_matching_index < 0:
+            first_matching_index = idx
+        if _rt_pool_slot_is_usable(slot) and _rt_usms8_success_count_from_state(slot) == 0:
+            continue
+        slots[idx] = _rt_usms8_entry_slot(entry, success_count=0)
+        if first_changed_index < 0:
+            first_changed_index = idx
+        changed += 1
+    try:
+        current_index = int(float(str(raw.get("active_index") or 0)))
+    except Exception:
+        current_index = 0
+    if changed or (first_matching_index >= 0 and current_index != first_matching_index):
+        # A since-window import should resume from the earliest recovered order,
+        # matching the operator's "from this time onward" usage order.
+        active_index = first_matching_index if first_matching_index >= 0 else first_changed_index
+        _rt_save_email_usms8_pool(slots, active_index=active_index)
+    return changed
+
+
+def _rt_import_email_usms8_orders_since_to_pool(
+    service=None,
+    since_text: str = "",
+    *,
+    max_pages: int = 20,
+    page_size: int = 100,
+) -> int:
+    """Import existing usms8 orders into the email RT phone pool for sequential reuse."""
+    if service is None:
+        service = Usms8PhoneService(log_fn=lambda msg: _log(f"      [RT-USMS8] {msg}"))
+    entries = service.load_order_entries_since(
+        str(since_text or "").strip(),
+        max_pages=max_pages,
+        page_size=page_size,
+    )
+    imported = _rt_append_email_usms8_entries_to_pool(entries, reactivate_existing=True)
+    reactivated = _rt_reactivate_email_usms8_pool_orders_since(since_text)
+    imported += reactivated
+    _log(f"      [RT-USMS8] 已导入 usms8 历史订单手机号 {imported}/{len(entries or [])} 个")
+    return imported
+
+
+def _rt_save_email_usms8_reuse_state(entry: Usms8PhoneEntry, *, success_count: int) -> None:
+    """Backward-compatible helper: persist a one-number pool."""
+    _rt_save_email_usms8_pool([
+        _rt_usms8_entry_slot(entry, success_count=success_count),
+    ])
+
+
+def _rt_reset_email_usms8_reuse_state() -> None:
+    """Clear the persisted email-RT usms8 number; tests and manual resets use this."""
+    try:
+        get_db().delete_runtime_key(_RT_EMAIL_USMS8_STATE_KEY)
+    except Exception:
+        pass
+
+
+def _rt_usms8_prefix_text(value) -> str:
+    """Normalize a configured usms8 prefix to digits for comparisons."""
+    if str(value or "").strip() == _USMS8_RANDOM_PREFIX_MARKER:
+        return _USMS8_RANDOM_PREFIX_MARKER
+    return re.sub(r"\D+", "", str(value or "").strip())
+
+
+def _rt_usms8_prefix_is_excluded(prefix, excluded_prefixes) -> bool:
+    """Return whether a configured prefix has been suspended for this run."""
+    prefix_text = _rt_usms8_prefix_text(prefix)
+    if not prefix_text:
+        return False
+    for raw in excluded_prefixes or set():
+        excluded = _rt_usms8_prefix_text(raw)
+        if excluded and (prefix_text.startswith(excluded) or excluded.startswith(prefix_text)):
+            return True
+    return False
+
+
+def _rt_usms8_phone_has_excluded_prefix(phone: str, excluded_prefixes) -> bool:
+    """Check persisted numbers against suspended configured prefixes."""
+    digits = _rt_phone_digits(phone)
+    return any(
+        excluded and digits.startswith(excluded)
+        for excluded in (_rt_usms8_prefix_text(item) for item in (excluded_prefixes or set()))
+    )
+
+
+def _rt_usms8_config_prefix_for_phone(service, phone: str) -> str:
+    """Pick the configured prefix that produced this phone, falling back to a provider hint."""
+    if getattr(service, "random_prefix", False):
+        return _USMS8_RANDOM_PREFIX_MARKER
+    digits = _rt_phone_digits(phone)
+    configured = sorted(
+        {_rt_usms8_prefix_text(item) for item in getattr(service, "prefix_values", [])},
+        key=len,
+        reverse=True,
+    )
+    for prefix in configured:
+        if prefix and digits.startswith(prefix):
+            return prefix
+    try:
+        return _rt_usms8_prefix_text(service.prefix_hint(phone))
+    except Exception:
+        return digits[:4]
+
+
+def _rt_usms8_available_config_prefixes(service, excluded_prefixes) -> list[str]:
+    """Return remaining configured prefixes after runtime suspicious-behavior suspension."""
+    if getattr(service, "random_prefix", False):
+        return [] if _rt_usms8_prefix_is_excluded(_USMS8_RANDOM_PREFIX_MARKER, excluded_prefixes) else [
+            _USMS8_RANDOM_PREFIX_MARKER
+        ]
+    raw_values = getattr(service, "prefix_values", None)
+    if raw_values is None:
+        return []
+    return [
+        _rt_usms8_prefix_text(item)
+        for item in raw_values
+        if _rt_usms8_prefix_text(item) and not _rt_usms8_prefix_is_excluded(item, excluded_prefixes)
+    ]
+
+
+def _rt_suspend_usms8_prefix_for_run(state: dict, service, prefix: str, reason: str) -> bool:
+    """Remove a risky prefix from this task's effective usms8 prefix list."""
+    prefix_text = _rt_usms8_prefix_text(prefix)
+    if not prefix_text:
+        return False
+    _RT_USMS8_SUSPENDED_PREFIXES.add(prefix_text)
+    state.setdefault("excluded_prefixes", set()).add(prefix_text)
+    if getattr(service, "random_prefix", False):
+        if hasattr(service, "prefix_values"):
+            service.prefix_values = []
+        _log(f"      [RT-USMS8] 随机前缀模式下屏蔽号码前缀={prefix_text}: {reason}")
+        return True
+    if hasattr(service, "prefix_values"):
+        service.prefix_values = [
+            value for value in getattr(service, "prefix_values", [])
+            if not _rt_usms8_prefix_is_excluded(value, {prefix_text})
+        ]
+    if hasattr(service, "prefix"):
+        service.prefix = ",".join(str(value) for value in getattr(service, "prefix_values", []))
+    _log(f"      [RT-USMS8] 暂停 prefix={prefix_text}: {reason}")
+    return True
+
+
+def _rt_reset_usms8_suspicious_state(state: dict) -> None:
+    """Clear consecutive suspicious-behavior counters after a non-suspicious outcome."""
+    if not isinstance(state, dict):
+        return
+    state.pop("suspicious_prefix", None)
+    state.pop("suspicious_failures", None)
+
+
+def _rt_note_usms8_suspicious_failure(state: dict, service, entry: Usms8PhoneEntry) -> bool:
+    """Count suspicious rejects and suspend the current configured prefix on the third hit."""
+    if not isinstance(state, dict):
+        return False
+    prefix = _rt_usms8_config_prefix_for_phone(service, getattr(entry, "phone", ""))
+    previous_prefix = str(state.get("suspicious_prefix") or "")
+    count = int(state.get("suspicious_failures") or 0) + 1 if previous_prefix == prefix else 1
+    state["suspicious_prefix"] = prefix
+    state["suspicious_failures"] = count
+    limit = max(1, _rt_env_int("USMS8_SUSPICIOUS_PREFIX_LIMIT", 3))
+    _log(f"      [RT-USMS8] prefix={prefix or '-'} suspicious behavior 连续 {count}/{limit} 次")
+    if count < limit:
+        return False
+    _rt_suspend_usms8_prefix_for_run(state, service, prefix, f"连续 {count} 次 suspicious behavior")
+    _rt_reset_usms8_suspicious_state(state)
+    return True
+
+
+def _rt_acquire_reusable_email_usms8_entry(service, state: dict) -> Usms8PhoneEntry | None:
+    """Return the next usable persisted usms8 phone before buying a new batch."""
+    raw = _rt_load_email_usms8_reuse_state()
+    slots = _rt_usms8_pool_slots_from_state(raw)
+    limit = _rt_usms8_success_reuse_limit()
+    excluded_prefixes = set(state.get("excluded_prefixes") or set())
+    excluded_prefixes.update(_RT_USMS8_SUSPENDED_PREFIXES)
+    state["excluded_prefixes"] = excluded_prefixes
+    excluded_phones = state.setdefault("excluded_phones", set())
+    changed = False
+
+    for idx, slot in enumerate(slots):
+        entry = _rt_usms8_entry_from_state(slot)
+        if not entry:
+            continue
+        success_count = _rt_usms8_success_count_from_state(slot)
+        phone_digits = _rt_phone_digits(entry.phone)
+        if success_count >= limit and not slot.get("unusable"):
+            slot["unusable"] = True
+            slot["unusable_reason"] = f"success_count_reached_{limit}"
+            slot["updated_at"] = time.time()
+            changed = True
+            _log(
+                f"      [RT-USMS8] 手机号 {_rt_mask_phone(entry.phone)} "
+                f"已成功接码 {success_count} 次，达到 {limit}，标记不可用"
+            )
+        if (
+            slot.get("unusable")
+            or phone_digits in excluded_phones
+            or _rt_usms8_phone_has_excluded_prefix(entry.phone, excluded_prefixes)
+        ):
+            if phone_digits:
+                # Persisted bad/exhausted numbers should never be returned by a later
+                # buy/create response, even when the provider recycles old orders.
+                excluded_phones.add(phone_digits)
+            continue
+        state["entry"] = entry
+        state["reuse_success_count"] = success_count
+        _rt_save_email_usms8_pool(slots, active_index=idx)
+        _log(f"      [RT-USMS8] 复用手机号 {_rt_mask_phone(entry.phone)} 已成功接码 {success_count} 次")
+        return entry
+
+    if changed:
+        _rt_save_email_usms8_pool(slots, active_index=max(0, len(slots) - 1))
+
+    try:
+        entries = service.acquire_phone_entries(
+            exclude_prefixes=excluded_prefixes,
+            exclude_phones=excluded_phones,
+        )
+    except TypeError:
+        entries = service.acquire_phone_entries(exclude_prefixes=excluded_prefixes)
+    except AttributeError:
+        entry = service.acquire_phone(exclude_prefixes=excluded_prefixes)
+        entries = [entry] if entry else []
+    if not entries:
+        return None
+    new_slots = [_rt_usms8_entry_slot(entry, success_count=0) for entry in entries if entry]
+    if not new_slots:
+        return None
+    slots.extend(new_slots)
+    active_index = len(slots) - len(new_slots)
+    entry = _rt_usms8_entry_from_state(slots[active_index])
+    if entry:
+        state["entry"] = entry
+        state["reuse_success_count"] = 0
+        _rt_save_email_usms8_pool(slots, active_index=active_index)
+    return entry
+
+
+def _rt_mark_email_usms8_code_success(entry: Usms8PhoneEntry, code: str) -> None:
+    clean_code = str(code or "").strip()
+    if not entry or not clean_code:
+        return
+    raw = _rt_load_email_usms8_reuse_state()
+    slots = _rt_usms8_pool_slots_from_state(raw)
+    target_digits = _rt_phone_digits(getattr(entry, "phone", ""))
+    active_index = 0
+    slot_found = False
+    success_count = 0
+    for idx, slot in enumerate(slots):
+        saved = _rt_usms8_entry_from_state(slot)
+        if saved and _rt_phone_digits(saved.phone) == target_digits:
+            active_index = idx
+            success_count = _rt_usms8_success_count_from_state(slot)
+            slot_found = True
+            break
+    if not slot_found:
+        slots.append(_rt_usms8_entry_slot(entry, success_count=0))
+        active_index = len(slots) - 1
+    success_count += 1
+    entry.seen_codes.add(clean_code)
+    slots[active_index] = _rt_usms8_entry_slot(
+        entry,
+        success_count=success_count,
+        unusable=success_count >= _rt_usms8_success_reuse_limit(),
+        unusable_reason=(
+            f"success_count_reached_{_rt_usms8_success_reuse_limit()}"
+            if success_count >= _rt_usms8_success_reuse_limit()
+            else ""
+        ),
+    )
+    _rt_save_email_usms8_pool(slots, active_index=active_index)
+    _log(f"      [RT-USMS8] 手机号 {_rt_mask_phone(entry.phone)} 接码成功累计 {success_count} 次")
+
+
+def _rt_discard_email_usms8_entry(state: dict, reason: str = "") -> None:
+    """Stop reusing a usms8 number that OpenAI rejected before sending SMS."""
+    if not isinstance(state, dict):
+        return
+    entry = state.get("entry")
+    service = state.get("service")
+    phone = getattr(entry, "phone", "")
+    if phone:
+        state.setdefault("excluded_phones", set()).add(_rt_phone_digits(phone))
+    if phone:
+        suffix = f": {reason}" if reason else ""
+        _log(f"      [RT-USMS8] 丢弃手机号 {_rt_mask_phone(phone)}{suffix}")
+    if entry:
+        raw = _rt_load_email_usms8_reuse_state()
+        slots = _rt_usms8_pool_slots_from_state(raw)
+        target_digits = _rt_phone_digits(phone)
+        marked = False
+        for idx, slot in enumerate(slots):
+            saved = _rt_usms8_entry_from_state(slot)
+            if saved and _rt_phone_digits(saved.phone) == target_digits:
+                # Keep exhausted/bad numbers in the DB with an explicit unusable marker.
+                slot["unusable"] = True
+                slot["unusable_reason"] = str(reason or "discarded").strip()
+                slot["updated_at"] = time.time()
+                _rt_save_email_usms8_pool(slots, active_index=idx)
+                marked = True
+                break
+        if not marked:
+            slots.append(_rt_usms8_entry_slot(
+                entry,
+                success_count=0,
+                unusable=True,
+                unusable_reason=str(reason or "discarded").strip(),
+            ))
+            _rt_save_email_usms8_pool(slots, active_index=len(slots) - 1)
+    state.pop("entry", None)
+    state.pop("reuse_success_count", None)
+
+
+def _rt_is_phone_rate_limit_text(text: str) -> bool:
+    """Match OpenAI's English/Chinese add-phone request-frequency errors."""
+    value = str(text or "").lower()
+    return bool(
+        re.search(
+            r"too many phone verification requests|too many .*phone.*requests|"
+            r"phone verification requests.*try again later|手机.*请求.*过多|请求.*频繁",
+            value,
+            re.I,
+        )
+    )
+
+
+def _rt_phone_rate_limit_sleep_seconds() -> int:
+    """Return the cooldown used after OpenAI says phone requests are too frequent."""
+    return _rt_positive_int_value(
+        os.getenv("RT_PHONE_RATE_LIMIT_SLEEP_SECONDS") or os.getenv("PHONE_RATE_LIMIT_SLEEP_SECONDS"),
+        180,
+    )
+
+
+def _rt_sleep_after_phone_rate_limit(prefix: str = "RT") -> None:
+    """Pause before continuing so the next phone attempt does not immediately hit the same limit."""
+    seconds = _rt_phone_rate_limit_sleep_seconds()
+    if seconds <= 0:
+        return
+    _log(f"      [{prefix}] OpenAI 请求过多，休息 {seconds} 秒后继续")
+    time.sleep(seconds)
+
+
+def _rt_is_phone_suspicious_text(text: str) -> bool:
+    """Match OpenAI's phone-cluster risk error; this number must not be reused."""
+    value = str(text or "").lower()
+    return bool(re.search(
+        r"suspicious behavior from phone numbers similar to yours|"
+        r"phone numbers similar to yours|"
+        r"手机号.*异常|号码.*异常|手机号.*风险|号码.*风险",
+        value,
+        re.I,
+    ))
+
+
+def _rt_is_phone_already_in_use_text(text: str) -> bool:
+    """Match OpenAI's terminal add-phone rejection for numbers already bound elsewhere."""
+    value = str(text or "").lower()
+    return bool(re.search(
+        r"phone number already in use|number already in use|"
+        r"手机号.*已.*使用|号码.*已.*使用|手机号.*已.*绑定|号码.*已.*绑定",
+        value,
+        re.I,
+    ))
+
+
+def _rt_is_phone_max_accounts_text(text: str) -> bool:
+    """Match OpenAI's add-phone rejection when the number reached its account limit."""
+    value = str(text or "").lower()
+    return bool(re.search(
+        r"already linked to the maximum number of accounts|maximum number of accounts|"
+        r"手机号.*(?:绑定|账号).*上限|号码.*(?:绑定|账号).*上限|达到.*(?:绑定|账号).*上限",
+        value,
+        re.I,
+    ))
+
+
+def _rt_phone_terminal_failure_reason(reason: str) -> str:
+    """Keep terminal phone failures specific so the pool does not hide OpenAI's real reason."""
+    raw = str(reason or "").strip()
+    clipped = raw[:180]
+    if _rt_is_phone_max_accounts_text(raw):
+        return f"OpenAI 提示手机号绑定数达到上限: {clipped}"
+    if _rt_is_phone_already_in_use_text(raw):
+        return f"OpenAI 提示手机号已被使用: {clipped}"
+    return clipped or "OpenAI 提示手机号不可用"
+
+
+def _rt_mark_usms8_phone_rate_limited(state: dict, *, prefix: str = "RT-USMS8") -> bool:
+    """Mark the current usms8 number unusable when OpenAI rate-limits that phone."""
+    if not isinstance(state, dict):
+        return False
+    entry = state.get("entry")
+    phone = getattr(entry, "phone", "")
+    if not phone:
+        _log(f"      [{prefix}] OpenAI 请求过多，但没有当前 usms8 手机号上下文")
+        _rt_sleep_after_phone_rate_limit(prefix)
+        return False
+    _log(f"      [{prefix}] 手机号 {_rt_mask_phone(phone)} OpenAI 请求过多，切换下一个手机号")
+    _rt_sleep_after_phone_rate_limit(prefix)
+    _rt_discard_email_usms8_entry(state, "OpenAI 请求过多")
+    state.pop("phone_rate_limit_failures", None)
+    return True
+
+
+def _rt_retry_same_usms8_phone_after_rate_limit(page, state: dict, *, proxy_url: str = "") -> bool:
+    """Browser add-phone rate-limit handler: switch away from the rejected usms8 number."""
+    if not _rt_mark_usms8_phone_rate_limited(state, prefix="RT-USMS8"):
+        return False
+    # The current page is still on add-phone; submit the next persisted number,
+    # or let the normal acquisition path buy a fresh batch if the pool is empty.
+    return _rt_submit_email_add_phone_with_usms8(page, state, proxy_url=proxy_url)
+
+
+def _rt_extract_sms_codes_from_payload(payload, _depth: int = 0) -> list[str]:
+    """Extract all plausible 4-8 digit SMS codes from varied provider response shapes."""
+    if payload is None:
+        return []
+    if isinstance(payload, dict):
+        codes: list[str] = []
+        for key in ("data", "record", "sms", "message", "result"):
+            codes.extend(_rt_extract_sms_codes_from_payload(payload.get(key), _depth + 1))
+        for key in ("sms_code", "verify_code", "verification_code", "otp", "code", "content", "text", "msg"):
+            value = payload.get(key)
+            # The top-level usms8 `code` is a status flag, while nested
+            # `data.code` may be the actual numeric OTP.
+            if key == "code" and _depth == 0 and isinstance(value, (int, float)):
+                continue
+            codes.extend(_rt_extract_sms_codes_from_payload(value, _depth + 1))
+        return list(dict.fromkeys(code for code in codes if code))
+    if isinstance(payload, (list, tuple)):
+        codes: list[str] = []
+        for item in payload:
+            codes.extend(_rt_extract_sms_codes_from_payload(item, _depth + 1))
+        return list(dict.fromkeys(code for code in codes if code))
+    return re.findall(r"(?<!\d)(\d{4,8})(?!\d)", str(payload or ""))
+
+
+def _rt_extract_sms_code_from_payload(payload, _depth: int = 0) -> str:
+    """Extract the first 4-8 digit SMS code from the provider payload."""
+    codes = _rt_extract_sms_codes_from_payload(payload, _depth=_depth)
+    return codes[0] if codes else ""
+
+
+def _rt_find_nested_text(payload, *keys: str) -> str:
+    """Find the first non-empty string under any of the given keys."""
+    if isinstance(payload, dict):
+        for key in keys:
+            value = str(payload.get(key) or "").strip()
+            if value:
+                return value
+        for value in payload.values():
+            found = _rt_find_nested_text(value, *keys)
+            if found:
+                return found
+    if isinstance(payload, (list, tuple)):
+        for item in payload:
+            found = _rt_find_nested_text(item, *keys)
+            if found:
+                return found
+    return ""
+
+
+def _rt_is_usms8_temporary_access_limit_text(text: str) -> bool:
+    """Detect usms8's throttling text that can still mean buy/create created an order."""
+    value = str(text or "").lower()
+    return bool(
+        "请求过于频繁" in value
+        or "当前用户访问已被临时限制" in value
+        or "temporarily limited" in value
+        or "too frequent" in value
+    )
+
+
+def _rt_usms8_country_label_for_cate(cate_id: str) -> str:
+    """Map usms8 project category ids to labels OpenAI's phone selector can match."""
+    try:
+        cid = int(float(str(cate_id or "0")))
+    except Exception:
+        cid = 0
+    return {
+        2: "United States",
+        3: "Canada",
+        4: "Hong Kong",
+        5: "United States",
+        6: "United Kingdom",
+        7: "Indonesia",
+    }.get(cid, "")
+
+
+class Usms8ApiError(RuntimeError):
+    """RuntimeError carrying a non-success usms8 JSON body for recovery paths."""
+
+    def __init__(self, path: str, body: dict):
+        self.path = str(path or "")
+        self.body = body if isinstance(body, dict) else {}
+        msg = self.body.get("msg") or self.body.get("message") or self.body
+        super().__init__(f"usms8 {self.path} 失败: {msg}")
+
+
+class Usms8PhoneService:
+    """Minimal usms8 client for buying a ChatGPT number and polling its SMS record."""
+
+    def __init__(
+        self,
+        *,
+        api_token: str = "",
+        app_id: str = "",
+        cate_id: str = "",
+        app_name: str = "",
+        buy_type: int | str = "",
+        num: int | str = "",
+        expiry: int | str = "",
+        prefix: str = "",
+        base_url: str = "",
+        session=None,
+        log_fn=None,
+        sleep_fn=None,
+        time_fn=None,
+        max_attempts: int | None = None,
+        poll_interval_seconds: int | None = None,
+        otp_timeout_seconds: int | None = None,
+    ):
+        self.api_token = (
+            str(api_token or "").strip()
+            or os.getenv("USMS8_API_TOKEN", "").strip()
+            or os.getenv("SMS8_API_TOKEN", "").strip()
+            or _USMS8_DEFAULT_API_TOKEN
+        )
+        self.app_id = str(app_id or os.getenv("USMS8_APP_ID", "") or _USMS8_DEFAULT_APP_ID).strip()
+        self.cate_id = str(cate_id or os.getenv("USMS8_CATE_ID", "") or _USMS8_DEFAULT_CATE_ID).strip()
+        self.app_name = str(app_name or os.getenv("USMS8_APP_NAME", "") or _USMS8_DEFAULT_APP_NAME).strip()
+        # These map directly to the usms8 buy/create API fields circled in the operator docs.
+        self.buy_type = _rt_positive_int_value(
+            buy_type or os.getenv("USMS8_TYPE") or os.getenv("USMS8_BUY_TYPE"),
+            _USMS8_DEFAULT_BUY_TYPE,
+        )
+        self.num = _rt_positive_int_value(
+            num or os.getenv("USMS8_NUM") or os.getenv("USMS8_BUY_NUM"),
+            _USMS8_DEFAULT_BUY_NUM,
+        )
+        self.expiry = _rt_positive_int_value(
+            expiry or os.getenv("USMS8_EXPIRY") or os.getenv("USMS8_BUY_EXPIRY"),
+            _USMS8_DEFAULT_EXPIRY,
+        )
+        self.prefix = str(prefix or os.getenv("USMS8_PREFIX", "") or _USMS8_DEFAULT_PREFIX).strip()
+        self.random_prefix = _rt_usms8_random_prefix_enabled(self.prefix)
+        self.prefix_values = _rt_usms8_prefix_values(self.prefix)
+        self.base_url = str(base_url or os.getenv("USMS8_BASE_URL", "") or _USMS8_DEFAULT_BASE_URL).strip().rstrip("/")
+        self.session = session or requests.Session()
+        self.log_fn = log_fn or (lambda _msg: None)
+        self.sleep_fn = sleep_fn or time.sleep
+        self.time_fn = time_fn or time.time
+        self.max_attempts = _rt_positive_int_value(max_attempts or os.getenv("USMS8_MAX_ATTEMPTS"), 3)
+        self.poll_interval_seconds = _rt_positive_int_value(
+            poll_interval_seconds or os.getenv("USMS8_POLL_INTERVAL"),
+            5,
+        )
+        self.otp_timeout_seconds = _rt_positive_int_value(
+            otp_timeout_seconds or os.getenv("USMS8_OTP_TIMEOUT"),
+            180,
+            minimum=10,
+        )
+        self._resolved_app_id = ""
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.api_token)
+
+    def prefix_hint(self, phone: str) -> str:
+        return _rt_phone_digits(phone)[:7]
+
+    def _headers(self) -> dict:
+        return {"Authorization": self.api_token, "Accept": "application/json"}
+
+    def _api_url(self, path: str) -> str:
+        return f"{self.base_url}/api/v1/{path.lstrip('/')}"
+
+    def _post_json(self, path: str, payload: dict) -> dict:
+        url = self._api_url(path)
+        response = self.session.post(url, json=payload, headers=self._headers(), timeout=30)
+        if response.status_code != 200:
+            raise RuntimeError(f"usms8 {path} HTTP {response.status_code}: {str(response.text or '')[:180]}")
+        try:
+            body = response.json()
+        except Exception as exc:
+            raise RuntimeError(f"usms8 {path} 返回非 JSON: {str(response.text or '')[:180]}") from exc
+        if str(body.get("code")) not in {"1", "True", "true"}:
+            raise Usms8ApiError(path, body)
+        data = body.get("data")
+        return data if isinstance(data, dict) else {"value": data}
+
+    def _resolve_app_id(self) -> str:
+        if self.app_id:
+            return self.app_id
+        if self._resolved_app_id:
+            return self._resolved_app_id
+
+        payload = {"cate_id": int(float(self.cate_id)), "name": self.app_name} if self.cate_id else {"name": self.app_name}
+        data = self._post_json("app/list", payload)
+        apps = data.get("list") or []
+        exact = [
+            app for app in apps
+            if str(app.get("name") or "").strip().lower() == self.app_name.lower()
+            and int(float(str(app.get("num") or "0"))) > 0
+        ]
+        candidates = exact or [
+            app for app in apps
+            if self.app_name.lower() in str(app.get("name") or "").lower()
+            and int(float(str(app.get("num") or "0"))) > 0
+        ]
+        if not candidates:
+            raise RuntimeError(f"usms8 未找到可用项目: cate_id={self.cate_id} name={self.app_name}")
+        self._resolved_app_id = str(candidates[0].get("id") or "").strip()
+        if not self._resolved_app_id:
+            raise RuntimeError("usms8 项目返回空 id")
+        self.log_fn(f"usms8 项目: id={self._resolved_app_id} cate={self.cate_id} name={self.app_name}")
+        return self._resolved_app_id
+
+    def _entries_from_payload(self, payload: dict, *, ordernum: str = "") -> list[Usms8PhoneEntry]:
+        raw_items = []
+        if isinstance(payload.get("list"), list):
+            raw_items.extend(payload.get("list") or [])
+        data = payload.get("data")
+        if isinstance(data, dict):
+            raw_items.append(data)
+        if payload.get("tel") or payload.get("phone"):
+            raw_items.append(payload)
+
+        url_list = payload.get("url_list") or []
+        fallback_host = str((url_list[0] if url_list else "") or "https://api.sms8.net").rstrip("/")
+        entries = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            phone = str(item.get("tel") or item.get("phone") or item.get("number") or "").strip()
+            token = str(item.get("token") or "").strip()
+            api_url = str(item.get("api") or "").strip()
+            if not api_url and token:
+                api_url = f"{fallback_host}/api/record?token={urllib.parse.quote(token)}"
+            if not phone:
+                continue
+            entries.append(Usms8PhoneEntry(
+                phone=phone,
+                api_url=api_url,
+                api_id=str(item.get("id") or item.get("api_id") or "").strip(),
+                ordernum=ordernum,
+                app_id=str(item.get("app_id") or self._resolved_app_id or self.app_id or "").strip(),
+                country_label=_rt_usms8_country_label_for_cate(str(item.get("cate_id") or self.cate_id)),
+            ))
+        return entries
+
+    def _list_orders(self, *, page: int = 1, page_size: int = 100) -> tuple[list[dict], int]:
+        """Read the usms8 dashboard order list through the API used by the web UI."""
+        data = self._post_json("order/list", {
+            "page": max(1, int(page or 1)),
+            "limit": max(1, int(page_size or 100)),
+            "yearly": 0,
+        })
+        raw_orders = data.get("list") if isinstance(data.get("list"), list) else []
+        orders = [order for order in raw_orders if isinstance(order, dict)]
+        try:
+            total = int(float(str(data.get("total") or len(orders))))
+        except Exception:
+            total = len(orders)
+        return orders, max(0, total)
+
+    def _order_time(self, order: dict) -> datetime | None:
+        """Parse usms8 order timestamps so imported orders can be used oldest first."""
+        text = str((order or {}).get("create_time") or (order or {}).get("created_at") or "").strip()
+        return _rt_usms8_since_time(text)
+
+    def _order_matches_current_config(self, order: dict) -> bool:
+        """Keep recovery scoped to the configured ChatGPT project/operator."""
+        if not isinstance(order, dict):
+            return False
+        target_app_id = str(self._resolved_app_id or self.app_id or "").strip()
+        order_app_id = str(order.get("app_id") or "").strip()
+        if target_app_id and order_app_id and order_app_id != target_app_id:
+            return False
+        target_cate_id = str(self.cate_id or "").strip()
+        order_cate_id = str(order.get("cate_id") or "").strip()
+        if target_cate_id and order_cate_id and order_cate_id != target_cate_id:
+            return False
+        return True
+
+    def _entries_for_orders(
+        self,
+        orders: list[dict],
+        *,
+        pause_between_orders: float = 0.0,
+    ) -> list[Usms8PhoneEntry]:
+        """Expand order rows into per-phone entries, skipping unreadable rows."""
+        entries: list[Usms8PhoneEntry] = []
+        seen_orders: set[str] = set()
+        for idx, order in enumerate(orders):
+            if idx > 0 and pause_between_orders > 0:
+                self.sleep_fn(float(pause_between_orders))
+            ordernum = _rt_find_nested_text(order, "ordernum", "order_num", "orderNo", "order_no")
+            if not ordernum or ordernum in seen_orders:
+                continue
+            seen_orders.add(ordernum)
+            for attempt in range(1, 4):
+                try:
+                    entries.extend(self._load_order_entries(ordernum))
+                    break
+                except Usms8ApiError as exc:
+                    if _rt_is_usms8_temporary_access_limit_text(str(exc)) and attempt < 3:
+                        # order/api shares the same throttling as buy/create; slow down
+                        # instead of hammering the provider into more empty recoveries.
+                        wait_seconds = min(10.0, 2.0 * attempt)
+                        self.log_fn(f"usms8 读取历史订单 {ordernum} 被限流，等待 {wait_seconds:g}s 后重试")
+                        self.sleep_fn(wait_seconds)
+                        continue
+                    self.log_fn(f"usms8 读取历史订单 {ordernum} 失败: {str(exc)[:120]}")
+                    break
+                except Exception as exc:
+                    self.log_fn(f"usms8 读取历史订单 {ordernum} 失败: {str(exc)[:120]}")
+                    break
+        return entries
+
+    def _load_order_entries(self, ordernum: str) -> list[Usms8PhoneEntry]:
+        data = self._post_json("order/api", {"ordernum": ordernum})
+        return self._entries_from_payload(data, ordernum=ordernum)
+
+    def load_recent_order_entries(self, *, max_orders: int = 5, page_size: int = 20) -> list[Usms8PhoneEntry]:
+        """Recover the newest matching orders after buy/create reports a throttled request."""
+        orders, _total = self._list_orders(page=1, page_size=max(max_orders, page_size))
+        matched = [order for order in orders if self._order_matches_current_config(order)]
+        return self._entries_for_orders(matched[:max(1, int(max_orders or 1))])
+
+    def load_order_entries_since(
+        self,
+        since_text: str,
+        *,
+        max_pages: int = 20,
+        page_size: int = 100,
+    ) -> list[Usms8PhoneEntry]:
+        """Load all matching usms8 order numbers created at or after a timestamp."""
+        since_dt = _rt_usms8_since_time(since_text)
+        try:
+            pause_between_orders = max(0.0, float(os.getenv("USMS8_ORDER_IMPORT_INTERVAL", "1.0")))
+        except Exception:
+            pause_between_orders = 1.0
+        collected: list[dict] = []
+        for page in range(1, max(1, int(max_pages or 1)) + 1):
+            orders, total = self._list_orders(page=page, page_size=page_size)
+            if not orders:
+                break
+            page_times = []
+            for order in orders:
+                created_at = self._order_time(order)
+                if created_at:
+                    page_times.append(created_at)
+                if since_dt and (not created_at or created_at < since_dt):
+                    continue
+                if self._order_matches_current_config(order):
+                    collected.append(order)
+            if since_dt and page_times and min(page_times) < since_dt:
+                break
+            if total and page * page_size >= total:
+                break
+        collected.sort(key=lambda order: (
+            self._order_time(order) or datetime.max,
+            str(order.get("id") or ""),
+            str(order.get("ordernum") or ""),
+        ))
+        return self._entries_for_orders(collected, pause_between_orders=pause_between_orders)
+
+    def _recover_entries_after_limited_buy(self, error: Usms8ApiError) -> list[Usms8PhoneEntry]:
+        """Treat usms8 temporary-limit buy/create as possibly successful and recover orders."""
+        body = getattr(error, "body", {}) if isinstance(error, Usms8ApiError) else {}
+        data = body.get("data") if isinstance(body.get("data"), dict) else body
+        ordernum = _rt_find_nested_text(data, "ordernum", "order_num", "orderNo", "order_no")
+        if ordernum:
+            entries = self._load_order_entries(ordernum)
+            if entries:
+                return entries
+        return self.load_recent_order_entries(max_orders=max(5, self.num), page_size=max(20, self.num))
+
+    def acquire_phone_entries(self, *, exclude_prefixes=None, exclude_phones=None) -> list[Usms8PhoneEntry]:
+        """Buy one usms8 order and return every usable number from that batch."""
+        if not self.enabled:
+            return []
+        excluded = {str(prefix or "").strip() for prefix in (exclude_prefixes or set()) if str(prefix or "").strip()}
+        excluded_digits = {
+            _rt_phone_digits(phone)
+            for phone in (exclude_phones or set())
+            if _rt_phone_digits(phone)
+        }
+        app_id = int(float(self._resolve_app_id()))
+        last_error = ""
+        for attempt in range(1, self.max_attempts + 1):
+            available_prefixes = [
+                prefix_value for prefix_value in self.prefix_values
+                if not _rt_usms8_prefix_is_excluded(
+                    _USMS8_RANDOM_PREFIX_MARKER if prefix_value is None else prefix_value,
+                    excluded,
+                )
+            ]
+            if not available_prefixes:
+                self.log_fn("usms8 prefix 配置项已无可用前缀，停止购号")
+                return []
+            for prefix_value in available_prefixes:
+                # usms8 buy/create accepts one prefix per request; comma config
+                # means trying each configured prefix. '*' means random, so omit prefix.
+                payload = {
+                    "app_id": app_id,
+                    "type": self.buy_type,
+                    "num": self.num,
+                    "expiry": self.expiry,
+                }
+                if prefix_value is not None:
+                    payload["prefix"] = prefix_value
+                prefix_label = _USMS8_RANDOM_PREFIX_MARKER if prefix_value is None else prefix_value
+                try:
+                    data = self._post_json("buy/create", payload)
+                    ordernum = _rt_find_nested_text(data, "ordernum", "order_num", "orderNo", "order_no")
+                    entries = self._entries_from_payload(data, ordernum=ordernum)
+                    if not entries and ordernum:
+                        entries = self._load_order_entries(ordernum)
+                except Usms8ApiError as exc:
+                    last_error = str(exc)
+                    if _rt_is_usms8_temporary_access_limit_text(last_error):
+                        try:
+                            entries = self._recover_entries_after_limited_buy(exc)
+                        except Exception as recover_exc:
+                            raise RuntimeError(
+                                "usms8 buy/create 返回临时限制，可能已下单；"
+                                f"但从订单列表恢复失败: {str(recover_exc)[:160]}"
+                            ) from recover_exc
+                        if not entries:
+                            raise RuntimeError(
+                                "usms8 buy/create 返回临时限制，可能已下单；"
+                                "订单列表未找到可用手机号，已停止继续下单"
+                            )
+                        self.log_fn(
+                            f"usms8 buy/create 返回临时限制，已从订单列表恢复 {len(entries)} 个手机号"
+                        )
+                    else:
+                        self.log_fn(
+                            f"usms8 购号失败 {attempt}/{self.max_attempts} prefix={prefix_label}: {last_error[:160]}"
+                        )
+                        continue
+                except Exception as exc:
+                    last_error = str(exc)
+                    self.log_fn(
+                        f"usms8 购号失败 {attempt}/{self.max_attempts} prefix={prefix_label}: {last_error[:160]}"
+                    )
+                    continue
+                usable = []
+                for entry in entries:
+                    if _rt_usms8_phone_has_excluded_prefix(entry.phone, excluded):
+                        continue
+                    if _rt_phone_digits(entry.phone) in excluded_digits:
+                        continue
+                    usable.append(entry)
+                if usable:
+                    # Some provider responses can include more rows than the requested
+                    # num; respect the operator setting before persisting the batch.
+                    usable = usable[:self.num]
+                    self.log_fn(
+                        f"usms8 已购买手机号批次 num={self.num} count={len(usable)} "
+                        f"first={_rt_mask_phone(usable[0].phone)} order={usable[0].ordernum or '-'}"
+                    )
+                    return usable
+                last_error = f"usms8 订单未返回可用手机号 prefix={prefix_label}"
+        raise RuntimeError(last_error or "usms8 获取手机号失败")
+
+    def acquire_phone(self, *, exclude_prefixes=None, exclude_phones=None) -> Usms8PhoneEntry | None:
+        """Backward-compatible single-number wrapper around the batch buyer."""
+        entries = self.acquire_phone_entries(exclude_prefixes=exclude_prefixes, exclude_phones=exclude_phones)
+        return entries[0] if entries else None
+
+    def wait_for_code(self, entry: Usms8PhoneEntry, *, timeout: int | None = None, ignored_codes=None) -> str:
+        """Poll the per-number record API until a new SMS code appears or times out."""
+        if not entry or not entry.api_url:
+            return ""
+        ignored = {str(code).strip() for code in (ignored_codes or set()) if str(code).strip()}
+        deadline = self.time_fn() + max(1, int(timeout or self.otp_timeout_seconds))
+        while True:
+            try:
+                response = self.session.get(entry.api_url, headers={"Accept": "application/json"}, timeout=30)
+                payload = response.json()
+            except Exception as exc:
+                self.log_fn(f"usms8 轮询短信异常: {str(exc)[:120]}")
+                payload = {}
+            code = _rt_extract_sms_code_from_payload(payload)
+            if code and code not in ignored and code not in entry.seen_codes:
+                entry.seen_codes.add(code)
+                self.log_fn(f"usms8 收到手机号验证码 len={len(code)}")
+                return code
+            if self.time_fn() >= deadline:
+                self.log_fn("usms8 等手机验证码超时")
+                return ""
+            self.sleep_fn(min(self.poll_interval_seconds, max(0.0, deadline - self.time_fn())))
+
+
+def _rt_submit_email_add_phone_with_usms8(page, state: dict, *, proxy_url: str = "") -> bool:
+    """For email RT only: buy a fresh usms8 number, submit it to OpenAI add-phone."""
+    if not isinstance(state, dict):
+        state = {}
+    service = state.get("service")
+    if service is None:
+        try:
+            service = Usms8PhoneService(log_fn=lambda msg: _log(f"      [RT-USMS8] {msg}"))
+        except Exception as exc:
+            _log(f"      [RT-USMS8] 初始化失败: {str(exc)[:160]}")
+            return False
+        state["service"] = service
+    if not getattr(service, "enabled", False):
+        _log("      [RT-USMS8] 未配置 usms8 token，无法完成邮箱 RT add-phone")
+        return False
+
+    entry = state.get("entry")
+    if entry is None:
+        try:
+            entry = _rt_acquire_reusable_email_usms8_entry(service, state)
+        except Exception as exc:
+            _log(f"      [RT-USMS8] 获取手机号失败: {str(exc)[:160]}")
+            return False
+        if not entry:
+            _log("      [RT-USMS8] 平台无可用手机号")
+            return False
+        state["entry"] = entry
+
+    country_label = getattr(entry, "country_label", "") or _rt_usms8_country_label_for_cate(getattr(service, "cate_id", ""))
+    ok = _submit_rt_phone(
+        page,
+        getattr(entry, "phone", ""),
+        country_label=country_label,
+        log_label="usms8 手机号提交",
+    )
+    if not ok:
+        # The current phone failed before an accepted SMS challenge; keep the
+        # rest of the purchased batch and mark only this slot unusable in DB.
+        _rt_discard_email_usms8_entry(state, "手机号提交失败")
+    return bool(ok)
+
+
+def _rt_fetch_usms8_phone_otp(state: dict, *, ignored_codes=None, mark_success: bool = True) -> str:
+    """Poll the usms8 entry; protocol mode can delay success marking until OpenAI accepts it."""
+    if not isinstance(state, dict):
+        return ""
+    service = state.get("service")
+    entry = state.get("entry")
+    if not service or not entry:
+        return ""
+    try:
+        code = service.wait_for_code(entry, ignored_codes=ignored_codes)
+    except TypeError:
+        code = service.wait_for_code(entry)
+    except Exception as exc:
+        _log(f"      [RT-USMS8] 取手机验证码异常: {str(exc)[:160]}")
+        return ""
+    if code and mark_success:
+        _rt_mark_email_usms8_code_success(entry, code)
+    return code or ""
+
+
+def _rt_manual_phone_success_reuse_limit() -> int:
+    """Manual numbers are operator-provided and intentionally capped at three accepted OTPs."""
+    return max(1, _rt_env_int("MANUAL_PHONE_OTP_REUSE_SUCCESS_LIMIT", manual_phone_otp.REUSE_SUCCESS_LIMIT))
+
+
+def _rt_load_manual_phone_otp_state() -> dict:
+    """Read the manual phone pool from its own runtime_meta key, isolated from usms8."""
+    try:
+        state = get_db().get_runtime_json(manual_phone_otp.RUNTIME_KEY, {}) or {}
+    except Exception as exc:
+        _log(f"      [RT-MANUAL-PHONE] 读取手动接码池失败: {str(exc)[:120]}")
+        state = {}
+    if isinstance(state, dict) and manual_phone_otp.has_entries(state):
+        return state
+    snapshot = _rt_load_manual_phone_otp_snapshot_state()
+    return snapshot if snapshot else (state if isinstance(state, dict) else {})
+
+
+def _rt_load_manual_phone_otp_snapshot_state() -> dict:
+    """Recover the runner-provided manual pool snapshot when a child sees an empty DB."""
+    raw = {}
+    snapshot_path = str(os.getenv("MANUAL_PHONE_OTP_POOL_PATH") or "").strip()
+    if snapshot_path:
+        try:
+            with open(snapshot_path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except Exception as exc:
+            _log(f"      [RT-MANUAL-PHONE] 读取手动接码池快照失败: {str(exc)[:120]}")
+    if not raw:
+        snapshot_json = str(os.getenv("MANUAL_PHONE_OTP_POOL_JSON") or "").strip()
+        if snapshot_json:
+            try:
+                raw = json.loads(snapshot_json)
+            except Exception as exc:
+                _log(f"      [RT-MANUAL-PHONE] 解析手动接码池快照失败: {str(exc)[:120]}")
+    entries = manual_phone_otp.pool_entries_from_state(raw if isinstance(raw, dict) else {})
+    if not entries:
+        return {}
+    try:
+        active_index = int((raw or {}).get("active_index") or 0)
+    except Exception:
+        active_index = 0
+    state = manual_phone_otp.pool_state(entries, active_index=active_index)
+    try:
+        get_db().set_runtime_json(manual_phone_otp.RUNTIME_KEY, state)
+    except Exception as exc:
+        _log(f"      [RT-MANUAL-PHONE] 写入手动接码池快照失败: {str(exc)[:120]}")
+    _log(f"      [RT-MANUAL-PHONE] 从启动快照恢复手动接码池 entries={len(entries)}")
+    return state
+
+
+def _rt_manual_phone_pool_configured(state: dict | None = None) -> bool:
+    """A configured manual pool is authoritative, even after all rows are exhausted."""
+    if _rt_no_phone_only_enabled():
+        return False
+    if manual_phone_otp.has_entries(state if state is not None else _rt_load_manual_phone_otp_state()):
+        return True
+    return _rt_env_flag("MANUAL_PHONE_OTP_ENABLED", "0")
+
+
+def _rt_write_manual_phone_otp_snapshot_state(state: dict) -> None:
+    """Keep the runner snapshot aligned with DB updates made inside child processes."""
+    snapshot_path = str(os.getenv("MANUAL_PHONE_OTP_POOL_PATH") or "").strip()
+    if not snapshot_path or not isinstance(state, dict):
+        return
+    try:
+        folder = os.path.dirname(os.path.abspath(snapshot_path))
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        tmp_path = f"{snapshot_path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp_path, snapshot_path)
+    except Exception as exc:
+        _log(f"      [RT-MANUAL-PHONE] 同步手动接码池快照失败: {str(exc)[:120]}")
+
+
+def _rt_save_manual_phone_otp_pool(entries: list[dict], *, active_index: int = 0) -> None:
+    """Persist manual pool state without touching the usms8 phone reuse key."""
+    state = manual_phone_otp.pool_state(entries, active_index=active_index)
+    try:
+        get_db().set_runtime_json(manual_phone_otp.RUNTIME_KEY, state)
+    except Exception as exc:
+        _log(f"      [RT-MANUAL-PHONE] 保存手动接码池失败: {str(exc)[:120]}")
+    _rt_write_manual_phone_otp_snapshot_state(state)
+
+
+def _rt_manual_phone_entry_key(entry: dict) -> tuple[str, str]:
+    """Use phone plus URL so a provider URL change can still be tracked explicitly."""
+    if not isinstance(entry, dict):
+        return ("", "")
+    return (_rt_phone_digits(entry.get("phone", "")), str(entry.get("sms_url") or "").strip())
+
+
+def _rt_manual_phone_skip_key(entry: dict) -> str:
+    """Use a stable string key for per-task manual-phone skip bookkeeping."""
+    phone, sms_url = _rt_manual_phone_entry_key(entry)
+    if not phone:
+        return ""
+    return f"{phone}\n{sms_url}"
+
+
+def _rt_manual_phone_entry_is_usable(entry: dict) -> bool:
+    """Return whether a manual phone can still be selected for another add-phone attempt."""
+    if not isinstance(entry, dict) or entry.get("unusable"):
+        return False
+    try:
+        success_count = int(float(str(entry.get("success_count") or 0)))
+    except Exception:
+        success_count = 0
+    return success_count < _rt_manual_phone_success_reuse_limit()
+
+
+def _rt_refresh_manual_phone_otp_entry(entry: dict) -> dict:
+    """Merge the active manual phone with its persisted DB row before reuse."""
+    if not isinstance(entry, dict):
+        return {}
+    target_key = _rt_manual_phone_entry_key(entry)
+    if not target_key[0]:
+        return entry
+    raw = _rt_load_manual_phone_otp_state()
+    for saved in manual_phone_otp.pool_entries_from_state(raw):
+        if _rt_manual_phone_entry_key(saved) == target_key:
+            entry.update(saved)
+            return entry
+    return entry
+
+
+def _rt_acquire_manual_phone_otp_entry(state: dict) -> dict | None:
+    """Select the next usable manual phone, honoring active_index and per-task skips."""
+    raw = _rt_load_manual_phone_otp_state()
+    entries = manual_phone_otp.pool_entries_from_state(raw)
+    if not entries:
+        return None
+    limit = _rt_manual_phone_success_reuse_limit()
+    try:
+        start_index = int((raw or {}).get("active_index") or 0)
+    except Exception:
+        start_index = 0
+    start_index = min(max(0, start_index), len(entries) - 1)
+    skipped = set()
+    if isinstance(state, dict):
+        skipped = {
+            str(item)
+            for item in (state.get("skipped_manual_phone_keys") or set())
+            if str(item)
+        }
+        state["skipped_manual_phone_keys"] = skipped
+    changed = False
+    ordered_indices = list(range(start_index, len(entries))) + list(range(0, start_index))
+    for idx in ordered_indices:
+        entry = entries[idx]
+        try:
+            success_count = int(float(str(entry.get("success_count") or 0)))
+        except Exception:
+            success_count = 0
+        if success_count >= limit and not entry.get("unusable"):
+            entry["unusable"] = True
+            entry["unusable_reason"] = f"success_count_reached_{limit}"
+            entry["updated_at"] = time.time()
+            changed = True
+        if not _rt_manual_phone_entry_is_usable(entry):
+            continue
+        if _rt_manual_phone_skip_key(entry) in skipped:
+            continue
+        state["entry"] = entry
+        _rt_save_manual_phone_otp_pool(entries, active_index=idx)
+        _log(
+            f"      [RT-MANUAL-PHONE] 使用手动手机号 {_rt_mask_phone(entry.get('phone', ''))} "
+            f"成功次数={success_count}/{limit}"
+        )
+        return entry
+    if changed:
+        _rt_save_manual_phone_otp_pool(entries, active_index=max(0, len(entries) - 1))
+    return None
+
+
+def _rt_mark_manual_phone_otp_success(entry: dict, code: str) -> bool:
+    """Increment accepted-use count only after OpenAI validates the SMS code."""
+    if not isinstance(entry, dict):
+        return False
+    target_key = _rt_manual_phone_entry_key(entry)
+    if not target_key[0]:
+        return False
+    raw = _rt_load_manual_phone_otp_state()
+    entries = manual_phone_otp.pool_entries_from_state(raw)
+    active_index = 0
+    found = False
+    spent = False
+    for idx, saved in enumerate(entries):
+        if _rt_manual_phone_entry_key(saved) != target_key:
+            continue
+        active_index = idx
+        found = True
+        saved["success_count"] = int(saved.get("success_count") or 0) + 1
+        seen_codes = {str(item).strip() for item in (saved.get("seen_codes") or []) if str(item).strip()}
+        clean_code = str(code or "").strip()
+        if clean_code:
+            seen_codes.add(clean_code)
+        saved["seen_codes"] = sorted(seen_codes)
+        saved["updated_at"] = time.time()
+        if saved["success_count"] >= _rt_manual_phone_success_reuse_limit():
+            saved["unusable"] = True
+            saved["unusable_reason"] = f"success_count_reached_{_rt_manual_phone_success_reuse_limit()}"
+        entry.update(saved)
+        spent = not _rt_manual_phone_entry_is_usable(saved)
+        _log(
+            f"      [RT-MANUAL-PHONE] 手机号 {_rt_mask_phone(saved.get('phone', ''))} "
+            f"接码成功累计 {saved['success_count']} 次"
+        )
+        break
+    if not found:
+        entry = dict(entry)
+        entry["success_count"] = 1
+        entry["seen_codes"] = [str(code or "").strip()] if str(code or "").strip() else []
+        entries.append(entry)
+        active_index = len(entries) - 1
+        spent = not _rt_manual_phone_entry_is_usable(entry)
+    _rt_save_manual_phone_otp_pool(entries, active_index=active_index)
+    return spent
+
+
+def _rt_discard_manual_phone_otp_entry(state: dict, reason: str = "") -> None:
+    """Mark only the current manual phone unusable; usms8 pool state stays untouched."""
+    if not isinstance(state, dict):
+        return
+    entry = state.get("entry")
+    if not isinstance(entry, dict):
+        return
+    target_key = _rt_manual_phone_entry_key(entry)
+    reason_text = str(reason or "discarded").strip()
+    raw = _rt_load_manual_phone_otp_state()
+    entries = manual_phone_otp.pool_entries_from_state(raw)
+    active_index = 0
+    for idx, saved in enumerate(entries):
+        if _rt_manual_phone_entry_key(saved) != target_key:
+            continue
+        saved["unusable"] = True
+        saved["unusable_reason"] = reason_text
+        saved["updated_at"] = time.time()
+        active_index = idx
+        break
+    else:
+        entry = dict(entry)
+        entry["unusable"] = True
+        entry["unusable_reason"] = reason_text
+        entries.append(entry)
+        active_index = len(entries) - 1
+    _rt_save_manual_phone_otp_pool(entries, active_index=active_index)
+    _log(f"      [RT-MANUAL-PHONE] 丢弃手动手机号 {_rt_mask_phone(entry.get('phone', ''))}: {reason_text}")
+    state.pop("entry", None)
+
+
+def _rt_release_manual_phone_otp_entry(state: dict, reason: str = "", *, skip_current: bool = False) -> None:
+    """Forget this attempt's manual phone without burning its reusable DB slot."""
+    if not isinstance(state, dict):
+        return
+    entry = state.pop("entry", None)
+    reason_text = str(reason or "临时失败").strip()
+    if isinstance(entry, dict):
+        if skip_current:
+            # Rate limits are temporary: keep the number reusable for later
+            # runs, but skip it in this task and move active_index forward.
+            skip_key = _rt_manual_phone_skip_key(entry)
+            if skip_key:
+                skipped = {
+                    str(item)
+                    for item in (state.get("skipped_manual_phone_keys") or set())
+                    if str(item)
+                }
+                skipped.add(skip_key)
+                state["skipped_manual_phone_keys"] = skipped
+            raw = _rt_load_manual_phone_otp_state()
+            entries = manual_phone_otp.pool_entries_from_state(raw)
+            target_key = _rt_manual_phone_entry_key(entry)
+            current_idx = next(
+                (idx for idx, saved in enumerate(entries) if _rt_manual_phone_entry_key(saved) == target_key),
+                -1,
+            )
+            if current_idx >= 0:
+                ordered = list(range(current_idx + 1, len(entries))) + list(range(0, current_idx))
+                next_idx = next(
+                    (
+                        idx
+                        for idx in ordered
+                        if _rt_manual_phone_entry_is_usable(entries[idx])
+                        and _rt_manual_phone_skip_key(entries[idx]) not in state.get("skipped_manual_phone_keys", set())
+                    ),
+                    current_idx,
+                )
+                _rt_save_manual_phone_otp_pool(entries, active_index=next_idx)
+        _log(
+            f"      [RT-MANUAL-PHONE] 保留手动手机号 {_rt_mask_phone(entry.get('phone', ''))}: {reason_text}"
+        )
+
+
+def _rt_manual_phone_failure_is_terminal(reason: str) -> bool:
+    """Only permanent OpenAI phone rejections should consume a manual-pool number."""
+    text = str(reason or "")
+    return (
+        _rt_is_phone_suspicious_text(text)
+        or _rt_is_phone_max_accounts_text(text)
+        or _rt_is_phone_already_in_use_text(text)
+        or "手机 OTP 获取超时" in text
+        or "OTP 获取超时" in text
+    )
+
+
+def _rt_protocol_manual_phone_e164(entry: dict) -> str:
+    """Format a manual-pool phone as US +1 unless the row already included that prefix."""
+    if not isinstance(entry, dict):
+        return ""
+    dial_code = _rt_phone_digits(entry.get("country_code") or manual_phone_otp.DEFAULT_COUNTRY_CODE)
+    return _rt_e164_phone_number(entry.get("phone", ""), dial_code)
+
+
+def _rt_fetch_manual_phone_otp(state: dict, *, ignored_codes=None) -> str:
+    """Poll one operator-provided SMS URL until a fresh 4-8 digit OTP appears."""
+    if not isinstance(state, dict):
+        return ""
+    entry = state.get("entry")
+    if not isinstance(entry, dict):
+        return ""
+    entry = _rt_refresh_manual_phone_otp_entry(entry)
+    state["entry"] = entry
+    sms_url = str(entry.get("sms_url") or "").strip()
+    if not sms_url:
+        return ""
+    ignored = {str(code).strip() for code in (ignored_codes or set()) if str(code).strip()}
+    ignored.update(str(code).strip() for code in (entry.get("seen_codes") or []) if str(code).strip())
+    timeout = _rt_positive_int_value(os.getenv("MANUAL_PHONE_OTP_TIMEOUT") or os.getenv("USMS8_OTP_TIMEOUT"), 180)
+    poll_interval = _rt_positive_int_value(
+        os.getenv("MANUAL_PHONE_OTP_POLL_INTERVAL") or os.getenv("USMS8_POLL_INTERVAL"),
+        5,
+    )
+    session = state.get("session")
+    if session is None:
+        session = requests.Session()
+        state["session"] = session
+    deadline = time.time() + timeout
+    while True:
+        try:
+            resp = session.get(sms_url, headers={"Accept": "application/json,text/plain,*/*"}, timeout=30)
+            try:
+                payload = resp.json()
+            except Exception:
+                payload = getattr(resp, "text", "")
+            codes = _rt_extract_sms_codes_from_payload(payload)
+            code = next((item for item in codes if item and item not in ignored), "")
+            if code:
+                _log(f"      [RT-MANUAL-PHONE] 手动手机号收到验证码 len={len(code)}")
+                return code
+        except Exception as exc:
+            _log(f"      [RT-MANUAL-PHONE] 轮询短信异常: {str(exc)[:120]}")
+        if time.time() >= deadline:
+            _log("      [RT-MANUAL-PHONE] 等手机验证码超时")
+            return ""
+        time.sleep(min(poll_interval, max(0.0, deadline - time.time())))
+
+
+def _rt_email_add_phone_provider(state: dict) -> str:
+    """Return the active browser add-phone provider for email RT fallback."""
+    return "manual" if isinstance(state, dict) and state.get("phone_provider") == "manual" else "usms8"
+
+
+def _rt_submit_email_add_phone_with_manual_pool(page, state: dict, *, proxy_url: str = "") -> bool:
+    """Submit a browser add-phone challenge with the operator-provided manual pool."""
+    if not isinstance(state, dict):
+        state = {}
+    if state.get("phone_provider") != "manual":
+        state.pop("entry", None)
+        state.pop("service", None)
+    state["phone_provider"] = "manual"
+
+    while True:
+        entry = state.get("entry")
+        if isinstance(entry, dict):
+            entry = _rt_refresh_manual_phone_otp_entry(entry)
+            if _rt_manual_phone_entry_is_usable(entry):
+                state["entry"] = entry
+            else:
+                state.pop("entry", None)
+                entry = None
+        if not isinstance(entry, dict):
+            entry = _rt_acquire_manual_phone_otp_entry(state)
+            if not entry:
+                _rt_raise_manual_phone_otp_exhausted("手动接码池已无可用手机号，停止本任务")
+            state["entry"] = entry
+
+        phone_e164 = _rt_protocol_manual_phone_e164(entry)
+        if not phone_e164:
+            _rt_discard_manual_phone_otp_entry(state, "手机号格式化失败")
+            continue
+
+        ok = _submit_rt_phone(
+            page,
+            phone_e164,
+            country_label=str(entry.get("country_label") or manual_phone_otp.DEFAULT_COUNTRY_LABEL),
+            log_label="手动手机号提交",
+        )
+        if ok:
+            return True
+        _rt_release_manual_phone_otp_entry(state, "手机号提交失败")
+        return False
+
+
+def _rt_retry_manual_phone_after_rate_limit(page, state: dict, *, proxy_url: str = "") -> bool:
+    """Skip the rate-limited manual phone, then try the next manual-pool number."""
+    _rt_sleep_after_phone_rate_limit("RT-MANUAL-PHONE")
+    _rt_release_manual_phone_otp_entry(state, "OpenAI 请求过多", skip_current=True)
+    return _rt_submit_email_add_phone_with_manual_pool(page, state, proxy_url=proxy_url)
+
+
+def _rt_fetch_email_add_phone_otp(state: dict, *, ignored_codes=None) -> str:
+    """Fetch the SMS code from the active email add-phone provider."""
+    if _rt_email_add_phone_provider(state) == "manual":
+        _log("      [RT-MANUAL-PHONE] 检测到手机验证码页面，从手动接码池取验证码 ...")
+        return _rt_fetch_manual_phone_otp(state, ignored_codes=ignored_codes)
+    _log("      [RT-USMS8] 检测到手机验证码页面，从 usms8 取验证码 ...")
+    return _rt_fetch_usms8_phone_otp(state, ignored_codes=ignored_codes)
+
+
+def _rt_discard_email_add_phone_entry(state: dict, reason: str) -> None:
+    """Discard the current browser add-phone number without crossing provider state."""
+    if _rt_email_add_phone_provider(state) == "manual":
+        if _rt_manual_phone_failure_is_terminal(reason):
+            _rt_discard_manual_phone_otp_entry(state, reason)
+        elif _rt_is_phone_rate_limit_text(reason):
+            _rt_release_manual_phone_otp_entry(state, reason, skip_current=True)
+        else:
+            _rt_release_manual_phone_otp_entry(state, reason)
+    else:
+        _rt_discard_email_usms8_entry(state, reason)
+
+
+def _rt_mark_email_add_phone_otp_success(state: dict, code: str) -> None:
+    """Count successful manual-pool browser OTP submissions; usms8 counts during fetch."""
+    if _rt_email_add_phone_provider(state) == "manual":
+        if _rt_mark_manual_phone_otp_success((state or {}).get("entry"), code):
+            state.pop("entry", None)
+
+
+def _rt_stage_protocol_manual_phone_success(
+    flow,
+    state: dict,
+    entry: dict,
+    *,
+    code: str,
+    phone_e164: str,
+    bound_email: str,
+) -> None:
+    """Remember a validated phone OTP until the OAuth/registration chain succeeds."""
+    if not isinstance(state, dict) or not isinstance(entry, dict):
+        return
+    clean_code = str(code or "").strip()
+    pending = {
+        "entry": dict(entry),
+        "code": clean_code,
+        "phone_e164": str(phone_e164 or "").strip(),
+        "bound_email": str(bound_email or "").strip(),
+    }
+    if clean_code:
+        seen_codes = {str(item).strip() for item in (entry.get("seen_codes") or []) if str(item).strip()}
+        seen_codes.add(clean_code)
+        entry["seen_codes"] = sorted(seen_codes)
+    state["pending_manual_phone_success"] = pending
+    setattr(flow, "_protocol_manual_phone_pending_success", pending)
+
+
+def _rt_commit_protocol_manual_phone_success(flow) -> None:
+    """Commit the staged manual phone use only after refresh_token/account success."""
+    state = getattr(flow, "_protocol_manual_phone_add_phone_state", None)
+    if not isinstance(state, dict):
+        state = {}
+    pending = state.pop("pending_manual_phone_success", None)
+    if not isinstance(pending, dict):
+        pending = getattr(flow, "_protocol_manual_phone_pending_success", None)
+    if not isinstance(pending, dict):
+        return
+    entry = pending.get("entry") if isinstance(pending.get("entry"), dict) else {}
+    code = str(pending.get("code") or "").strip()
+    spent = _rt_mark_manual_phone_otp_success(entry, code)
+    current = state.get("entry")
+    if spent and isinstance(current, dict) and _rt_manual_phone_entry_key(current) == _rt_manual_phone_entry_key(entry):
+        state.pop("entry", None)
+    bound_email = str(pending.get("bound_email") or "").strip()
+    phone_e164 = str(pending.get("phone_e164") or "").strip()
+    if bound_email and phone_e164:
+        _rt_persist_email_bound_phone(bound_email, phone_e164, log_prefix="RT-MANUAL-PHONE")
+    if hasattr(flow, "_protocol_manual_phone_pending_success"):
+        try:
+            delattr(flow, "_protocol_manual_phone_pending_success")
+        except Exception:
+            pass
+
+
+def _rt_protocol_usms8_phone_e164(entry: Usms8PhoneEntry, service) -> str:
+    """Format a usms8 phone for OpenAI's protocol add-phone API."""
+    phone = getattr(entry, "phone", "")
+    country_label = getattr(entry, "country_label", "") or _rt_usms8_country_label_for_cate(
+        getattr(service, "cate_id", "")
+    )
+    dial_code = _rt_dial_code_for_country("", country_label) or _rt_resolve_dial_code_from_phone_number(phone)
+    return _rt_e164_phone_number(phone, dial_code)
+
+
+def _rt_persist_email_bound_phone(email: str, phone: str, *, log_prefix: str = "RT-USMS8") -> bool:
+    """Persist a successful add-phone binding onto the existing email inventory row."""
+    target_email = str(email or "").strip().lower()
+    phone = str(phone or "").strip()
+    if not target_email or not phone:
+        return False
+    try:
+        account = get_db().find_latest_registered_account(target_email) or {}
+        account_id = int(account.get("id") or 0)
+        if not account_id:
+            return False
+        ok = get_db().update_registered_account_phone_number(account_id, phone)
+        if ok:
+            _log(f"      [{log_prefix}] 已记录账号绑定手机号: {target_email} -> {_rt_mask_phone(phone)}")
+        return bool(ok)
+    except Exception as exc:
+        _log(f"      [{log_prefix}] 记录绑定手机号失败: {str(exc)[:140]}")
+        return False
+
+
+def _rt_persist_email_bound_usms8_phone(email: str, state: dict) -> bool:
+    """Persist the usms8 add-phone number onto the existing email account row."""
+    target_email = str(email or "").strip().lower()
+    if not target_email or not isinstance(state, dict):
+        return False
+    entry = state.get("entry")
+    if not entry:
+        return False
+    service = state.get("service")
+    phone = _rt_protocol_usms8_phone_e164(entry, service) if service is not None else getattr(entry, "phone", "")
+    phone = str(phone or getattr(entry, "phone", "") or "").strip()
+    if not phone:
+        return False
+    return _rt_persist_email_bound_phone(target_email, phone, log_prefix="RT-USMS8")
+
+
+def _protocol_manual_phone_add_phone_handler(flow, *, continue_url: str = "") -> str:
+    """Complete AuthFlow add-phone with the DB-backed manual phone pool when available."""
+    state = getattr(flow, "_protocol_manual_phone_add_phone_state", None)
+    if not isinstance(state, dict):
+        state = {}
+        setattr(flow, "_protocol_manual_phone_add_phone_state", state)
+    manual_configured = _rt_manual_phone_pool_configured()
+    if not manual_configured:
+        return ""
+
+    while True:
+        entry = state.get("entry")
+        if isinstance(entry, dict):
+            entry = _rt_refresh_manual_phone_otp_entry(entry)
+            if _rt_manual_phone_entry_is_usable(entry):
+                state["entry"] = entry
+            else:
+                state.pop("entry", None)
+                entry = None
+        if entry is None:
+            entry = _rt_acquire_manual_phone_otp_entry(state)
+            if not entry:
+                _rt_raise_manual_phone_otp_exhausted("手动接码池已无可用手机号，停止本任务")
+            state["entry"] = entry
+
+        phone_e164 = _rt_protocol_manual_phone_e164(entry)
+        if not phone_e164:
+            _rt_discard_manual_phone_otp_entry(state, "手机号格式化失败")
+            continue
+
+        try:
+            _log(f"      [RT-MANUAL-PHONE] 提交 add-phone 手机号 {_rt_mask_phone(phone_e164)}")
+            send_resp = flow._add_phone_send(phone_e164)
+            send_page_type = flow._extract_page_type(send_resp)
+            send_continue = flow._normalize_continue_url(flow._extract_continue_url_from_step(send_resp))
+            if send_page_type not in ("phone_otp_verification", "external_url") and "phone-verification" not in (
+                send_continue or ""
+            ):
+                _rt_release_manual_phone_otp_entry(
+                    state,
+                    f"add-phone/send 未进入手机验证码页: page={send_page_type or '(empty)'}",
+                )
+                return continue_url or ""
+
+            phone_code = _rt_fetch_manual_phone_otp(state)
+            if not phone_code:
+                # A manual SMS URL that returns no code after the full window
+                # should not be retried forever; advance to the next pool row.
+                _rt_discard_manual_phone_otp_entry(state, "手机 OTP 获取超时")
+                continue
+
+            validate_resp = flow._phone_otp_validate(phone_code)
+            next_url = flow._normalize_continue_url(flow._extract_continue_url_from_step(validate_resp))
+            bound_email = (
+                getattr(flow, "_protocol_usms8_bound_email", "")
+                or getattr(getattr(flow, "result", None), "email", "")
+            )
+            _rt_stage_protocol_manual_phone_success(
+                flow,
+                state,
+                entry,
+                code=phone_code,
+                phone_e164=phone_e164,
+                bound_email=bound_email,
+            )
+            _log(f"      [RT-MANUAL-PHONE] add-phone 验证通过 next={(next_url or '')[:140]}")
+            return next_url or continue_url or ""
+        except Exception as exc:
+            reason = str(exc)
+            if _rt_is_phone_suspicious_text(reason):
+                _rt_discard_manual_phone_otp_entry(state, "OpenAI 提示相似号码存在 suspicious behavior")
+                continue
+            if _rt_is_phone_max_accounts_text(reason) or _rt_is_phone_already_in_use_text(reason):
+                _rt_discard_manual_phone_otp_entry(state, _rt_phone_terminal_failure_reason(reason))
+                continue
+            if _rt_is_phone_rate_limit_text(reason):
+                _rt_sleep_after_phone_rate_limit("RT-MANUAL-PHONE")
+                _rt_release_manual_phone_otp_entry(state, "OpenAI 请求过多", skip_current=True)
+                continue
+            _log(f"      [RT-MANUAL-PHONE] add-phone 接码失败: {reason[:180]}")
+            _rt_release_manual_phone_otp_entry(state, reason[:180] or "add-phone 接码失败")
+            return continue_url or ""
+
+
+def _protocol_usms8_add_phone_handler(flow, *, continue_url: str = "") -> str:
+    """Complete AuthFlow add-phone by buying/reusing usms8, sending it, then validating SMS OTP."""
+    state = getattr(flow, "_protocol_usms8_add_phone_state", None)
+    if not isinstance(state, dict):
+        state = {}
+        setattr(flow, "_protocol_usms8_add_phone_state", state)
+
+    service = state.get("service")
+    if service is None:
+        try:
+            service = Usms8PhoneService(log_fn=lambda msg: _log(f"      [RT-USMS8-PROTOCOL] {msg}"))
+        except Exception as exc:
+            _log(f"      [RT-USMS8-PROTOCOL] 初始化失败: {str(exc)[:160]}")
+            return continue_url or ""
+        state["service"] = service
+    if not getattr(service, "enabled", False):
+        _log("      [RT-USMS8-PROTOCOL] 未配置 usms8 token，无法完成纯协议 add-phone")
+        return continue_url or ""
+
+    while True:
+        entry = state.get("entry")
+        if entry is None:
+            try:
+                entry = _rt_acquire_reusable_email_usms8_entry(service, state)
+            except Exception as exc:
+                _log(f"      [RT-USMS8-PROTOCOL] 获取手机号失败: {str(exc)[:160]}")
+                return continue_url or ""
+            if not entry:
+                if not _rt_usms8_available_config_prefixes(service, state.get("excluded_prefixes")):
+                    _rt_raise_usms8_prefix_exhausted("prefix 配置项已无可用前缀，停止本任务")
+                else:
+                    _log("      [RT-USMS8-PROTOCOL] 平台无可用手机号")
+                return continue_url or ""
+            state["entry"] = entry
+
+        phone_e164 = _rt_protocol_usms8_phone_e164(entry, service)
+        if not phone_e164:
+            _rt_discard_email_usms8_entry(state, "手机号格式化失败")
+            state.pop("phone_rate_limit_failures", None)
+            _rt_reset_usms8_suspicious_state(state)
+            continue
+
+        try:
+            _log(f"      [RT-USMS8-PROTOCOL] 提交 add-phone 手机号 {_rt_mask_phone(phone_e164)}")
+            send_resp = flow._add_phone_send(phone_e164)
+            send_page_type = flow._extract_page_type(send_resp)
+            send_continue = flow._normalize_continue_url(flow._extract_continue_url_from_step(send_resp))
+            if send_page_type not in ("phone_otp_verification", "external_url") and "phone-verification" not in (
+                send_continue or ""
+            ):
+                _rt_discard_email_usms8_entry(
+                    state,
+                    f"add-phone/send 未进入手机验证码页: page={send_page_type or '(empty)'}",
+                )
+                state.pop("phone_rate_limit_failures", None)
+                _rt_reset_usms8_suspicious_state(state)
+                continue
+
+            phone_code = _rt_fetch_usms8_phone_otp(state, mark_success=False)
+            if not phone_code:
+                _log("      [RT-USMS8-PROTOCOL] 手机 OTP 获取超时")
+                _rt_discard_email_usms8_entry(state, "手机 OTP 获取超时")
+                state.pop("phone_rate_limit_failures", None)
+                _rt_reset_usms8_suspicious_state(state)
+                continue
+            validate_resp = flow._phone_otp_validate(phone_code)
+            _rt_mark_email_usms8_code_success(entry, phone_code)
+            next_url = flow._normalize_continue_url(flow._extract_continue_url_from_step(validate_resp))
+            bound_email = (
+                getattr(flow, "_protocol_usms8_bound_email", "")
+                or getattr(getattr(flow, "result", None), "email", "")
+            )
+            _rt_persist_email_bound_usms8_phone(bound_email, state)
+            _log(f"      [RT-USMS8-PROTOCOL] add-phone 验证通过 next={(next_url or '')[:140]}")
+            _rt_reset_usms8_suspicious_state(state)
+            return next_url or continue_url or ""
+        except Exception as exc:
+            reason = str(exc)
+            if _rt_is_phone_suspicious_text(reason):
+                suspended = _rt_note_usms8_suspicious_failure(state, service, entry)
+                _rt_discard_email_usms8_entry(
+                    state,
+                    "OpenAI 提示相似号码存在 suspicious behavior",
+                )
+                state.pop("phone_rate_limit_failures", None)
+                if suspended and not _rt_usms8_available_config_prefixes(service, state.get("excluded_prefixes")):
+                    _rt_raise_usms8_prefix_exhausted(
+                        "suspicious behavior 熔断后 prefix 配置项已无可用前缀，停止本任务"
+                    )
+                continue
+            if _rt_is_phone_already_in_use_text(reason):
+                # The SMS may have arrived, but OpenAI refused the binding, so
+                # this number is not a successful reusable add-phone number.
+                _rt_discard_email_usms8_entry(
+                    state,
+                    _rt_phone_terminal_failure_reason(reason),
+                )
+                state.pop("phone_rate_limit_failures", None)
+                _rt_reset_usms8_suspicious_state(state)
+                continue
+            if _rt_is_phone_max_accounts_text(reason):
+                # Maximum-account rejections are also terminal, but keep the
+                # reason distinct from a plain already-used response.
+                _rt_discard_email_usms8_entry(
+                    state,
+                    _rt_phone_terminal_failure_reason(reason),
+                )
+                state.pop("phone_rate_limit_failures", None)
+                _rt_reset_usms8_suspicious_state(state)
+                continue
+            if _rt_is_phone_rate_limit_text(reason):
+                _rt_mark_usms8_phone_rate_limited(state, prefix="RT-USMS8-PROTOCOL")
+                _rt_reset_usms8_suspicious_state(state)
+                continue
+            _log(f"      [RT-USMS8-PROTOCOL] add-phone 接码失败: {reason[:180]}")
+            _rt_discard_email_usms8_entry(state, reason[:180] or "add-phone 接码失败")
+            state.pop("phone_rate_limit_failures", None)
+            _rt_reset_usms8_suspicious_state(state)
+            continue
+
+
+def _protocol_email_add_phone_handler(flow, *, continue_url: str = "") -> str:
+    """Use a configured manual pool as authoritative; otherwise keep the usms8 path."""
+    if _rt_no_phone_only_enabled():
+        _log("      [RT-NO-PHONE] 无手机号补 RT 禁用纯协议 add-phone")
+        return ""
+    if _rt_manual_phone_pool_configured():
+        # Once a manual pool exists, it is authoritative for this protocol run;
+        # exhaustion raises manual_phone_otp_exhausted instead of buying usms8.
+        return _protocol_manual_phone_add_phone_handler(flow, continue_url=continue_url)
+    if not _rt_env_flag("USMS8_RT_ADD_PHONE_ENABLED", "1"):
+        return ""
+    return _protocol_usms8_add_phone_handler(flow, continue_url=continue_url)
+
+
+def _install_protocol_usms8_add_phone_handler(flow) -> None:
+    """Attach the protocol add-phone handler while preserving usms8 as the fallback path."""
+    if _rt_no_phone_only_enabled():
+        _log("      [RT-NO-PHONE] 无手机号补 RT 禁用纯协议 add-phone 手机号接码")
+        return
+    manual_state = _rt_load_manual_phone_otp_state()
+    manual_configured = _rt_manual_phone_pool_configured(manual_state)
+    if _rt_external_add_phone_skip_enabled() and not manual_configured:
+        _log("      [RT-USMS8-PROTOCOL] 外部补 RT 模式禁用 add-phone 手机号接码")
+        return
+    if not manual_configured and not _rt_env_flag("USMS8_RT_ADD_PHONE_ENABLED", "1"):
+        return
+    if getattr(flow, "add_phone_verification_handler", None):
+        return
+    flow.add_phone_verification_handler = _protocol_email_add_phone_handler
+    flow.add_phone_verification_success_handler = _rt_commit_protocol_manual_phone_success
 
 
 def _rt_first_visible(page, selectors):
@@ -6235,7 +12602,10 @@ def _submit_rt_phone(
             return False
         dial_code = _rt_resolve_dial_code_from_phone_number(phone_number) or _rt_dial_code_for_country(country_id, country_label)
         selected = _rt_try_select_phone_country(page, country_label, dial_code, phone_number)
-        value = _rt_national_phone_number(phone_number, dial_code) if selected else phone_number
+        # NANP numbers share +1; if the country picker remains at the default
+        # United States/Canada value, the visible field still needs national digits.
+        use_national_digits = selected or (dial_code == "1" and _rt_phone_digits(phone_number).startswith("1"))
+        value = _rt_national_phone_number(phone_number, dial_code) if use_national_digits else phone_number
         e164_value = _rt_e164_phone_number(phone_number, dial_code) or phone_number
         phone_input = _rt_phone_input(page) or phone_input
         if _rt_dom_fill_and_submit_phone(page, value, e164_value):
@@ -6290,6 +12660,8 @@ def _submit_rt_phone(
 
 def _rt_is_phone_verification_page(page) -> bool:
     url = (getattr(page, "url", "") or "").lower()
+    if "/add-phone" in url or "phone-number" in url:
+        return False
     if "phone-verification" in url:
         return True
     try:
@@ -6297,6 +12669,140 @@ def _rt_is_phone_verification_page(page) -> bool:
     except Exception:
         text = ""
     return bool(re.search(r"phone\s+verification|verify\s+your\s+phone|check\s+your\s+phone|sms|text\s+message|手机验证码|短信", text))
+
+
+def _rt_has_phone_request_rate_limit(page) -> bool:
+    """Detect add-phone failures where OpenAI did not send an SMS at all."""
+    try:
+        text = page.inner_text("body", timeout=1000)
+    except Exception:
+        return False
+    return bool(re.search(
+        r"too many phone verification requests|too many .*phone.*requests|"
+        r"phone verification requests.*try again later|手机.*请求.*过多|请求.*频繁",
+        text or "",
+        re.I,
+    ))
+
+
+def _rt_handle_add_phone_page(
+    page,
+    *,
+    auth_url: str,
+    code_captured: dict,
+    login_identifier_type: str,
+    email_add_phone_state: dict,
+    proxy_url: str = "",
+) -> str:
+    """Handle browser add-phone by submitting usms8 first for email accounts.
+
+    Returns one of: submitted, skipped, callback, moved, failed, break.
+    """
+    if not getattr(page, "_addphone_dumped", False):
+        try:
+            _safe_screenshot(page, "/tmp/rt_addphone.png")
+            btns = page.evaluate("""
+                () => Array.from(document.querySelectorAll('button,a[role=button],a,[role=button]')).map(b => ({
+                    text: (b.innerText||'').trim().slice(0,40),
+                    href: b.href||'',
+                    testid: b.getAttribute('data-testid')||'',
+                    type: b.getAttribute('type')||'',
+                    tag: b.tagName
+                })).filter(b => b.text || b.testid)
+            """)
+            _log(f"      [RT] add-phone 按钮列表: {btns}")
+            page._addphone_dumped = True
+        except Exception:
+            pass
+
+    if _rt_no_phone_only_enabled():
+        _log("      [RT-NO-PHONE] add-phone 需要手机号，按无手机号补 RT 模式停止当前账号")
+        return "failed"
+
+    manual_configured = login_identifier_type == "email" and _rt_manual_phone_pool_configured()
+    if login_identifier_type == "email" and _rt_external_add_phone_skip_enabled() and not manual_configured:
+        _log("      [RT] external_rt_add_phone_skipped: 外部补 RT 遇到 add-phone，跳过当前邮箱")
+        return "failed"
+
+    usms8_enabled = (
+        login_identifier_type == "email"
+        and not manual_configured
+        and _rt_env_flag("USMS8_RT_ADD_PHONE_ENABLED", "1")
+    )
+    if _rt_has_phone_request_rate_limit(page):
+        if manual_configured:
+            if email_add_phone_state.get("entry"):
+                if _rt_retry_manual_phone_after_rate_limit(
+                    page,
+                    email_add_phone_state,
+                    proxy_url=proxy_url,
+                ):
+                    return "submitted"
+                return "failed"
+            _log("      [RT-MANUAL-PHONE] OpenAI 提示手机号验证请求过多，但没有当前手动手机号上下文")
+            _rt_sleep_after_phone_rate_limit("RT-MANUAL-PHONE")
+            return "failed"
+        if usms8_enabled and email_add_phone_state.get("entry"):
+            if _rt_retry_same_usms8_phone_after_rate_limit(
+                page,
+                email_add_phone_state,
+                proxy_url=proxy_url,
+            ):
+                return "submitted"
+            return "failed"
+        _log("      [RT] OpenAI 提示手机号验证请求过多，停止本次 refresh_token 获取")
+        _rt_sleep_after_phone_rate_limit("RT")
+        return "failed"
+
+    if manual_configured:
+        # Manual pool is authoritative for browser OAuth fallback too; do not
+        # fall through to usms8 while operator-provided numbers exist/exhaust.
+        if _rt_submit_email_add_phone_with_manual_pool(page, email_add_phone_state, proxy_url=proxy_url):
+            return "submitted"
+        _log("      [RT-MANUAL-PHONE] 邮箱 RT add-phone 接码流程未完成")
+        return "failed"
+
+    if usms8_enabled:
+        # Once OpenAI requires add-phone for an email account, complete that
+        # state directly with usms8 instead of restarting the OAuth authorize URL.
+        if _rt_submit_email_add_phone_with_usms8(page, email_add_phone_state, proxy_url=proxy_url):
+            return "submitted"
+        _log("      [RT-USMS8] 邮箱 RT add-phone 接码流程未完成")
+        return "failed"
+
+    for sel in [
+        'a:has-text("Skip")', 'button:has-text("Skip")',
+        'a:has-text("Not now")', 'button:has-text("Not now")',
+        'a:has-text("Maybe later")', 'button:has-text("Maybe later")',
+        'a:has-text("Skip for now")', 'button:has-text("Skip for now")',
+        '[data-testid*="skip"]',
+        'a[href*="skip"]',
+    ]:
+        try:
+            b = page.query_selector(sel)
+            if b and b.is_visible():
+                b.click()
+                _log(f"      [RT] add-phone 跳过: {sel}")
+                time.sleep(2)
+                return "skipped"
+        except Exception:
+            pass
+
+    # Non-email or no-usms8 legacy fallback: a few sessions can escape add-phone
+    # by restarting the authorize URL. Email+usms8 paths never reach this branch.
+    if not getattr(page, "_addphone_retry_done", False):
+        page._addphone_retry_done = True
+        retry_state = _retry_rt_authorize_after_add_phone(page, auth_url, code_captured)
+        if retry_state == "callback":
+            return "callback"
+        if retry_state == "moved":
+            page._addphone_dumped = False
+            return "moved"
+
+    if not getattr(page, "_addphone_gaveup", False):
+        page._addphone_gaveup = True
+        _log("      [RT] add-phone 找不到 Skip 按钮，提前放弃避免 240s 空等")
+    return "break"
 
 
 def _rt_has_otp_error(page) -> bool:
@@ -6850,6 +13356,27 @@ def _oauth_token_exchange_error_is_transient(error: Exception) -> bool:
     )
 
 
+def _rt_error_is_identity_provider_mismatch(error: Exception) -> bool:
+    """Detect the about-you/password mismatch that needs a signup-style repair pass."""
+    text = str(error or "").lower()
+    return "identity_provider_mismatch" in text or "codex_about_you_identity_provider_mismatch" in text
+
+
+def _rt_apply_protocol_oauth_proxy(cfg, log_prefix: str) -> str:
+    """Keep protocol OAuth off the payment proxy unless explicitly overridden."""
+    protocol_proxy_url = str(
+        os.getenv("RT_PROTOCOL_OAUTH_PROXY_URL")
+        or os.getenv("RT_PROTOCOL_PROXY_URL")
+        or ""
+    ).strip()
+    cfg.proxy = protocol_proxy_url
+    if protocol_proxy_url:
+        _log(f"      [{log_prefix}] 协议 OAuth 使用专用代理: {_describe_proxy_cfg(protocol_proxy_url)}")
+    else:
+        _log(f"      [{log_prefix}] 协议 OAuth 使用系统网络（不继承支付代理）")
+    return protocol_proxy_url
+
+
 def _exchange_oauth_code_for_refresh_token(
     *,
     codex_client_id: str,
@@ -6902,6 +13429,262 @@ def _exchange_oauth_code_for_refresh_token(
     return ""
 
 
+def _exchange_refresh_token_with_protocol_oauth(
+    *,
+    email: str,
+    password: str,
+    mail_cfg: dict,
+    proxy_url: str = "",
+    oauth_client_id: str = "",
+) -> str:
+    """Use the CTF-reg protocol OAuth flow to get an RT before browser fallback."""
+    target_email = str(email or "").strip()
+    if not target_email:
+        return ""
+
+    try:
+        from config import Config
+        from mail_provider import MailProvider
+        from auth_flow import AuthFlow
+    except Exception as exc:
+        _log(f"      [RT-PROTOCOL] 协议 OAuth 依赖不可用: {str(exc)[:140]}")
+        return ""
+
+    cfg_path = os.path.join(_REPO_DIR, "CTF-reg", "config.paypal-proxy.json")
+    try:
+        cfg = Config.from_file(cfg_path) if os.path.exists(cfg_path) else Config()
+    except Exception as exc:
+        _log(f"      [RT-PROTOCOL] 读取注册配置失败，使用内存配置继续: {str(exc)[:120]}")
+        cfg = Config()
+
+    if isinstance(mail_cfg, dict):
+        catch_all_domain = str(mail_cfg.get("catch_all_domain") or "").strip()
+        if catch_all_domain:
+            cfg.mail.catch_all_domain = catch_all_domain
+        catch_all_domains = mail_cfg.get("catch_all_domains")
+        if isinstance(catch_all_domains, list):
+            cfg.mail.catch_all_domains = catch_all_domains
+    _rt_apply_protocol_oauth_proxy(cfg, "RT-PROTOCOL")
+
+    env_updates = {
+        "OAUTH_REFRESH_ONLY": "1",
+        "OAUTH_CODEX_RT_BEFORE_CALLBACK": "1",
+        "OAUTH_CODEX_RT_EXCHANGE": "0",
+        "OAUTH_CODEX_RT_SINGLE_ATTEMPT": "1",
+        "OAUTH_CODEX_PROMPT": "",
+        "OAUTH_EXCHANGE_BEFORE_CALLBACK": "0",
+        "SKIP_OAUTH_TOKEN_EXCHANGE": "1",
+        "OAUTH_ALLOW_GENERIC_TOKEN_EXCHANGE": "0",
+        "OAUTH_ALLOW_GENERIC_TOKEN_BRUTE_FORCE": "0",
+        "OAUTH_CODEX_CLIENT_ID": _resolve_codex_oauth_client_id(oauth_client_id),
+    }
+    _log("      [RT-PROTOCOL] 邮箱账号优先走协议 OAuth 获取 refresh_token ...")
+    flow = None
+
+    def _run_protocol_login_attempt(*, signup_probe: bool = False):
+        """Run one protocol-login attempt; signup_probe re-enters the original signup OTP branch."""
+        nonlocal flow
+        attempt_env = dict(env_updates)
+        if signup_probe:
+            attempt_env["LOCALAUTH_EXISTING_LOGIN_USE_LOGIN_HINT"] = "0"
+        with _rt_temporary_env(attempt_env):
+            mail = MailProvider(getattr(cfg.mail, "catch_all_domain", ""), proxy=str(cfg.proxy or ""))
+            outlook_account, outlook_selected, outlook_reason = _rt_outlook_account_for_protocol_oauth(target_email)
+            if outlook_selected:
+                if not outlook_account:
+                    _log(f"      [RT-PROTOCOL] Outlook 账号池无法绑定目标邮箱，浏览器兜底: {outlook_reason}")
+                    return None
+                from outlook_otp_provider import OutlookOtpProvider
+
+                # Bind the exact checked-out mailbox so protocol OTP polling
+                # does not reserve the next Outlook account from the pool.
+                mail._outlook_provider = OutlookOtpProvider(outlook_account, http_proxy=str(cfg.proxy or ""))
+                mail.current_email = target_email
+                _log(f"      [RT-PROTOCOL] Outlook 协议 OAuth 绑定目标邮箱: {target_email.lower()}")
+            flow = AuthFlow(cfg)
+            flow._protocol_usms8_bound_email = target_email
+            _install_protocol_usms8_add_phone_handler(flow)
+            return flow.run_protocol_login(mail, target_email, password=password or "")
+
+    try:
+        try:
+            result = _run_protocol_login_attempt(signup_probe=False)
+        except Exception as exc:
+            if not _rt_error_is_identity_provider_mismatch(exc):
+                raise
+            _log("      [RT-PROTOCOL] about-you 命中 identity_provider_mismatch，改走 signup 初始流程补全资料后重试")
+            result = _run_protocol_login_attempt(signup_probe=True)
+    except Exception as exc:
+        _log(f"      [RT-PROTOCOL] 协议 OAuth 未获得 RT，准备浏览器兜底: {str(exc)[:180]}")
+        return ""
+    if result is None:
+        return ""
+
+    rt = str(getattr(result, "refresh_token", "") or "").strip()
+    if rt:
+        _rt_persist_email_bound_usms8_phone(
+            target_email,
+            getattr(flow, "_protocol_usms8_add_phone_state", {}) or {},
+        )
+        _log(f"      [RT-PROTOCOL] ✅ 协议 OAuth 获得 refresh_token 长度={len(rt)}")
+        return rt
+    _log("      [RT-PROTOCOL] 协议 OAuth 返回空 refresh_token，准备浏览器兜底")
+    return ""
+
+
+def _exchange_refresh_token_with_phone_protocol_oauth(
+    *,
+    phone_number: str,
+    password: str,
+    mail_cfg: dict,
+    bound_email: str = "",
+    proxy_url: str = "",
+    oauth_client_id: str = "",
+    phone_activation_id: str = "",
+    phone_country_id: str = "",
+    phone_country_label: str = "",
+) -> str:
+    """Use phone+password protocol OAuth for phone-created accounts before browser fallback."""
+    target_phone = str(phone_number or "").strip()
+    if not target_phone:
+        return ""
+
+    try:
+        from config import Config
+        from mail_provider import MailProvider
+        from auth_flow import AuthFlow
+    except Exception as exc:
+        _log(f"      [RT-PHONE-PROTOCOL] 协议 OAuth 依赖不可用: {str(exc)[:140]}")
+        return ""
+
+    cfg_path = os.path.join(_REPO_DIR, "CTF-reg", "config.paypal-proxy.json")
+    try:
+        cfg = Config.from_file(cfg_path) if os.path.exists(cfg_path) else Config()
+    except Exception as exc:
+        _log(f"      [RT-PHONE-PROTOCOL] 读取注册配置失败，使用内存配置继续: {str(exc)[:120]}")
+        cfg = Config()
+
+    if isinstance(mail_cfg, dict):
+        catch_all_domain = str(mail_cfg.get("catch_all_domain") or "").strip()
+        if catch_all_domain:
+            cfg.mail.catch_all_domain = catch_all_domain
+        catch_all_domains = mail_cfg.get("catch_all_domains")
+        if isinstance(catch_all_domains, list):
+            cfg.mail.catch_all_domains = catch_all_domains
+    _rt_apply_protocol_oauth_proxy(cfg, "RT-PHONE-PROTOCOL")
+
+    env_updates = {
+        "OAUTH_REFRESH_ONLY": "1",
+        "OAUTH_CODEX_RT_BEFORE_CALLBACK": "1",
+        "OAUTH_CODEX_RT_EXCHANGE": "0",
+        "OAUTH_CODEX_RT_SINGLE_ATTEMPT": "1",
+        "OAUTH_CODEX_PROMPT": "",
+        "OAUTH_EXCHANGE_BEFORE_CALLBACK": "0",
+        "SKIP_OAUTH_TOKEN_EXCHANGE": "1",
+        "OAUTH_ALLOW_GENERIC_TOKEN_EXCHANGE": "0",
+        "OAUTH_ALLOW_GENERIC_TOKEN_BRUTE_FORCE": "0",
+        "OAUTH_CODEX_CLIENT_ID": _resolve_codex_oauth_client_id(oauth_client_id),
+    }
+    _log("      [RT-PHONE-PROTOCOL] 手机号账号优先走手机号+密码协议 OAuth 获取 refresh_token ...")
+    flow = None
+    bound_email = str(bound_email or "").strip()
+
+    def _phone_login_otp_handler(_flow, timeout=180, ignored_codes=None):
+        """Bridge AuthFlow's phone OTP wait to the original HeroSMS activation."""
+        code = _fetch_openai_phone_login_otp(
+            target_phone,
+            phone_activation_id,
+            country_id=phone_country_id,
+            country_label=phone_country_label,
+            proxy_url=proxy_url,
+            ignored_codes=ignored_codes or set(),
+        )
+        if not code:
+            raise TimeoutError("HeroSMS 未返回手机号登录验证码")
+        return code
+
+    try:
+        with _rt_temporary_env(env_updates):
+            mail = MailProvider(getattr(cfg.mail, "catch_all_domain", ""), proxy=str(cfg.proxy or ""))
+            if bound_email:
+                outlook_account, outlook_selected, outlook_reason = _rt_outlook_account_for_protocol_oauth(bound_email)
+                if outlook_selected:
+                    if not outlook_account:
+                        _log(f"      [RT-PHONE-PROTOCOL] 绑定邮箱无法匹配 Outlook 池，浏览器兜底: {outlook_reason}")
+                        return ""
+                    from outlook_otp_provider import OutlookOtpProvider
+
+                    # This only binds the OTP mailbox for add-email; the login
+                    # identity remains the phone number.
+                    mail._outlook_provider = OutlookOtpProvider(outlook_account, http_proxy=str(cfg.proxy or ""))
+                    mail.current_email = bound_email
+                    _log(f"      [RT-PHONE-PROTOCOL] 绑定邮箱 OTP 使用 Outlook: {bound_email.lower()}")
+            flow = AuthFlow(cfg)
+            flow.phone_login_otp_handler = _phone_login_otp_handler
+            result = flow.run_phone_protocol_login(
+                mail,
+                target_phone,
+                password=password or "",
+                bound_email=bound_email,
+                phone_activation_id=phone_activation_id,
+                phone_country_id=phone_country_id,
+                phone_country_label=phone_country_label,
+            )
+    except Exception as exc:
+        _log(f"      [RT-PHONE-PROTOCOL] 协议 OAuth 未获得 RT，准备浏览器兜底: {str(exc)[:180]}")
+        return ""
+
+    rt = str(getattr(result, "refresh_token", "") or "").strip()
+    if rt:
+        _log(f"      [RT-PHONE-PROTOCOL] ✅ 协议 OAuth 获得 refresh_token 长度={len(rt)}")
+        return rt
+    _log("      [RT-PHONE-PROTOCOL] 协议 OAuth 返回空 refresh_token，准备浏览器兜底")
+    return ""
+
+
+def _rt_outlook_account_for_protocol_oauth(target_email: str) -> tuple[dict | None, bool, str]:
+    """Return the exact Outlook pool account for protocol OAuth, if Outlook is active."""
+    email_key = str(target_email or "").strip().lower()
+    if not email_key:
+        return None, False, "empty_email"
+    if _rt_icloud_otp_forced_for_email(email_key):
+        return None, False, "icloud_source_forced"
+    try:
+        from outlook_otp_provider import outlook_otp_config
+    except Exception:
+        return None, False, "provider_unavailable"
+    try:
+        if not outlook_otp_config.is_enabled():
+            return None, False, "outlook_disabled"
+        state = outlook_otp_config.load_state()
+        accounts = state.get("accounts", []) if isinstance(state, dict) else []
+        for account in accounts:
+            if not isinstance(account, dict):
+                continue
+            if str(account.get("email") or "").strip().lower() != email_key:
+                continue
+            if str(account.get("status") or "").strip().lower() == "failed":
+                return None, True, f"{email_key} status=failed"
+            if not account.get("client_id") or not account.get("refresh_token"):
+                return None, True, f"{email_key} missing client_id/refresh_token"
+            return dict(account), True, "matched"
+        return None, True, f"{email_key} not_found"
+    except Exception as exc:
+        return None, True, f"state_error: {str(exc)[:120]}"
+
+
+def _rt_should_skip_protocol_oauth_for_outlook_source(target_email: str) -> bool:
+    """Skip only when Outlook is active but the target mailbox cannot be bound exactly."""
+    account, outlook_selected, reason = _rt_outlook_account_for_protocol_oauth(target_email)
+    if not outlook_selected:
+        return False
+    if account:
+        _log(f"      [RT-PROTOCOL] Outlook 邮箱池账号将走协议 OAuth: {str(target_email or '').strip().lower()}")
+        return False
+    _log(f"      [RT-PROTOCOL] Outlook 账号池未匹配目标邮箱，跳过协议 OAuth: {reason}")
+    return True
+
+
 def _exchange_refresh_token_with_session(email: str, password: str, mail_cfg: dict,
                                           proxy_url: str = "",
                                           oauth_client_id: str = "",
@@ -6928,21 +13711,65 @@ def _exchange_refresh_token_with_session(email: str, password: str, mail_cfg: di
     import tempfile as _tmp
     import shutil as _sh
     from urllib.parse import urlparse as _urlparse, urlencode as _urlencode, parse_qs as _parse_qs
-    from camoufox.sync_api import Camoufox
-    from browserforge.fingerprints import Screen
 
     def _b64url_nopad(raw: bytes) -> str:
         return _b64.urlsafe_b64encode(raw).decode().rstrip("=")
 
+    no_phone_only = _rt_no_phone_only_enabled()
     login_identifier_type = "phone" if str(account_identifier_type or "").strip().lower() == "phone" else "email"
     login_phone_number = (phone_number or (account_identifier if login_identifier_type == "phone" else "") or "").strip()
     login_email = (email or (account_identifier if login_identifier_type == "email" else "") or "").strip()
+    if no_phone_only and login_identifier_type == "phone":
+        if not login_email:
+            _log("      [RT-NO-PHONE] 手机号账号没有绑定邮箱，无法执行无手机号补 RT")
+            return ""
+        _log("      [RT-NO-PHONE] 手机号账号改用绑定邮箱登录，跳过手机号协议和短信")
+        login_identifier_type = "email"
+        login_phone_number = ""
     if login_identifier_type == "phone" and not login_phone_number:
         _log("      [RT] 手机号登录缺少 phone_number/account_identifier，回退邮箱登录")
         login_identifier_type = "email"
     if login_identifier_type == "email" and not login_email:
         _log("      [RT] 邮箱登录缺少 email")
         return ""
+
+    phone_protocol_first = False
+    email_protocol_first = False
+    if login_identifier_type == "email":
+        email_protocol_first = _rt_env_flag("RT_EMAIL_PROTOCOL_OAUTH_FIRST", "1")
+    elif login_identifier_type == "phone":
+        phone_protocol_first = (not no_phone_only) and _rt_env_flag("RT_PHONE_PROTOCOL_OAUTH_FIRST", "1")
+
+    if phone_protocol_first and login_phone_number:
+        rt = _exchange_refresh_token_with_phone_protocol_oauth(
+            phone_number=login_phone_number,
+            password=password or "",
+            mail_cfg=mail_cfg or {},
+            bound_email=login_email,
+            proxy_url=proxy_url,
+            oauth_client_id=oauth_client_id,
+            phone_activation_id=phone_activation_id,
+            phone_country_id=phone_country_id,
+            phone_country_label=phone_country_label,
+        )
+        if rt:
+            return rt
+        _log("      [RT] 手机号协议 OAuth 主路径失败，继续浏览器兜底")
+
+    if email_protocol_first and login_email:
+        if _rt_should_skip_protocol_oauth_for_outlook_source(login_email):
+            _log("      [RT] Outlook 邮箱池账号直接走浏览器 RT 兜底")
+        else:
+            rt = _exchange_refresh_token_with_protocol_oauth(
+                email=login_email,
+                password=password or "",
+                mail_cfg=mail_cfg or {},
+                proxy_url=proxy_url,
+                oauth_client_id=oauth_client_id,
+            )
+            if rt:
+                return rt
+            _log("      [RT] 协议 OAuth 主路径失败，继续浏览器兜底")
 
     codex_client_id = _resolve_codex_oauth_client_id(oauth_client_id)
     codex_redirect = "http://localhost:1455/auth/callback"
@@ -6983,6 +13810,9 @@ def _exchange_refresh_token_with_session(email: str, password: str, mail_cfg: di
     code_captured = {"url": ""}
 
     try:
+        from camoufox.sync_api import Camoufox
+        from browserforge.fingerprints import Screen
+
         with Camoufox(
             headless=not has_display,
             humanize=False,
@@ -7013,6 +13843,7 @@ def _exchange_refresh_token_with_session(email: str, password: str, mail_cfg: di
             _goto_rt_authorize_with_retries(page, auth_url)
 
             # [2] 填登录身份：手机号注册账号必须走手机号入口，邮箱账号保持原路径。
+            identity_submit_ts = time.time()
             if login_identifier_type == "phone":
                 if not _submit_rt_phone(
                     page,
@@ -7027,24 +13858,37 @@ def _exchange_refresh_token_with_session(email: str, password: str, mail_cfg: di
                     return ""
 
             # [3] 填密码；无密码账号必须显式切到 one-time-code，否则会卡在 password 页。
+            credential_submit_ts = 0.0
+            credential_state = ""
             if (password or "").strip():
+                credential_submit_ts = time.time()
                 pwd_state = _submit_rt_password(page, password, wait_timeout=20000)
+                credential_state = pwd_state
                 if pwd_state == "retry_page":
                     _log("      [RT] 登录密码阶段遇到 auth 错误页，尝试点击重试")
                     if not _rt_click_auth_retry(page, log_label="auth 错误页，点击重试"):
                         _log("      [RT] auth 错误页未找到 Try again 按钮")
                     _safe_screenshot(page, "/tmp/rt_pwd_skip.png")
             else:
+                credential_submit_ts = time.time()
                 if not _click_rt_passwordless_login(page):
                     _log("      [RT] 无密码账号未找到一次性验证码入口，继续观察页面")
                     _safe_screenshot(page, "/tmp/rt_pwd_skip.png")
+                    credential_state = "missing"
+                else:
+                    credential_state = "submitted"
 
             # [4] 处理 OTP / Turnstile / 各种中间页
             _log(f"      [RT] 登录步骤后 URL: {page.url[:120]}")
             _safe_screenshot(page, "/tmp/rt_after_pwd.png")
             # 最长等 4 分钟看能不能到 localhost callback
             end = time.time() + 240
-            otp_sent_ts = time.time()
+            otp_sent_ts = _rt_initial_email_otp_issued_after(
+                identity_submit_ts=identity_submit_ts,
+                credential_submit_ts=credential_submit_ts,
+                credential_state=credential_state,
+                email_otp_page=_rt_is_email_otp_challenge_page(page),
+            )
             otp_fetched = False
             email_otp_attempts = 0
             email_ignored_codes: set[str] = set()
@@ -7055,7 +13899,9 @@ def _exchange_refresh_token_with_session(email: str, password: str, mail_cfg: di
             phone_last_otp = ""
             otp_submitted_ts = 0.0
             email_verification_dumped = False
+            email_add_phone_state: dict = {}
             auth_retry_attempts = 0
+            auth_timeout_retry_attempts = 0
             last_url = ""
             last_log_ts = 0.0
             while time.time() < end:
@@ -7081,14 +13927,29 @@ def _exchange_refresh_token_with_session(email: str, password: str, mail_cfg: di
                     time.sleep(1)
                     continue
                 if _rt_is_auth_retry_error_page(page):
-                    auth_retry_attempts += 1
-                    if auth_retry_attempts > 3:
-                        _log("      [RT] auth 错误页重试超过上限，提前结束本次 refresh_token 获取")
-                        break
+                    is_timeout_error = _rt_is_auth_timeout_error_page(page)
+                    if is_timeout_error:
+                        auth_timeout_retry_attempts += 1
+                        # Timeout is a transient OpenAI page state; keep the RT run alive
+                        # while we retry this same OAuth chain.
+                        end = max(end, time.time() + 240)
+                        _log(f"      [RT] auth 页面 time out，第 {auth_timeout_retry_attempts} 次无限重试")
+                    else:
+                        auth_retry_attempts += 1
+                        if auth_retry_attempts > 3:
+                            _log("      [RT] auth 错误页重试超过上限，提前结束本次 refresh_token 获取")
+                            break
                     _safe_screenshot(page, "/tmp/rt_auth_retry_error.png")
                     if not _rt_click_auth_retry(page, log_label="auth 错误页，点击重试"):
                         _log("      [RT] auth 错误页未找到 Try again 按钮")
-                        break
+                        if is_timeout_error:
+                            _rt_reopen_auth_after_timeout(
+                                page,
+                                auth_url,
+                                attempt=auth_timeout_retry_attempts,
+                            )
+                        else:
+                            break
                     _rt_mark_last_codes_ignored_after_auth_retry(
                         email_ignored_codes,
                         email_last_otp,
@@ -7175,7 +14036,61 @@ def _exchange_refresh_token_with_session(email: str, password: str, mail_cfg: di
                             break
                         time.sleep(1)
                         continue
+                if login_identifier_type == "email" and _rt_is_phone_verification_page(page):
+                    if no_phone_only:
+                        _log("      [RT-NO-PHONE] 邮箱登录进入手机验证码页，停止当前账号")
+                        return ""
+                    phone_provider = _rt_email_add_phone_provider(email_add_phone_state)
+                    phone_log_prefix = "RT-MANUAL-PHONE" if phone_provider == "manual" else "RT-USMS8"
+                    if not email_add_phone_state.get("entry"):
+                        _log(f"      [{phone_log_prefix}] 邮箱 RT 进入手机验证码页，但没有接码上下文")
+                        return ""
+                    if phone_otp_fetched and _rt_has_otp_error(page):
+                        if phone_last_otp:
+                            phone_ignored_codes.add(phone_last_otp)
+                        if phone_otp_attempts >= 3:
+                            _log(f"      [{phone_log_prefix}] 手机 OTP 连续被拒，停止本次 refresh_token 获取")
+                            _rt_discard_email_add_phone_entry(email_add_phone_state, "手机 OTP 连续被拒")
+                            return ""
+                        _rt_click_phone_resend(page)
+                        phone_otp_fetched = False
+                    if not phone_otp_fetched:
+                        phone_otp_attempts += 1
+                        otp_code = _rt_fetch_email_add_phone_otp(
+                            email_add_phone_state,
+                            ignored_codes=phone_ignored_codes,
+                        )
+                        if not otp_code:
+                            _log(f"      [{phone_log_prefix}] 手机 OTP 获取超时，尝试点击重发后再等一次")
+                            if _rt_click_phone_resend(page):
+                                otp_code = _rt_fetch_email_add_phone_otp(
+                                    email_add_phone_state,
+                                    ignored_codes=phone_ignored_codes,
+                                )
+                        if not otp_code:
+                            _rt_discard_email_add_phone_entry(email_add_phone_state, "手机 OTP 获取超时")
+                            return ""
+                        _log(f"      [{phone_log_prefix}] 手机 OTP 已获取 (len={len(otp_code)})")
+                        filled = _rt_fill_otp_code(page, otp_code)
+                        if filled:
+                            time.sleep(0.5)
+                            for sel in ['button[type="submit"]', 'button:has-text("Continue")',
+                                        'button:has-text("Verify")']:
+                                b = page.query_selector(sel)
+                                if b and b.is_visible():
+                                    b.click()
+                                    _log(f"      [{phone_log_prefix}] 手机 OTP 提交")
+                                    break
+                            _rt_mark_email_add_phone_otp_success(email_add_phone_state, otp_code)
+                            phone_last_otp = otp_code
+                            phone_otp_fetched = True
+                            time.sleep(3)
+                    time.sleep(1)
+                    continue
                 if login_identifier_type == "phone" and _rt_is_phone_verification_page(page):
+                    if no_phone_only:
+                        _log("      [RT-NO-PHONE] 检测到手机验证码页，停止当前账号")
+                        return ""
                     if phone_otp_fetched and _rt_has_otp_error(page):
                         if phone_last_otp:
                             phone_ignored_codes.add(phone_last_otp)
@@ -7215,9 +14130,7 @@ def _exchange_refresh_token_with_session(email: str, password: str, mail_cfg: di
                             time.sleep(3)
                     time.sleep(1)
                     continue
-                if ("/email-otp" in cur or "passwordless" in cur or
-                    page.query_selector('input[autocomplete="one-time-code"]') or
-                    page.query_selector('input[inputmode="numeric"]')):
+                if _rt_is_email_otp_challenge_page(page):
                     if otp_fetched and _rt_has_otp_error(page):
                         _log("      [RT] email OTP 被拒，点击 Resend email 重新取码")
                         if email_last_otp:
@@ -7314,58 +14227,31 @@ def _exchange_refresh_token_with_session(email: str, password: str, mail_cfg: di
                             except Exception:
                                 pass
                             break
-                # /add-phone 页（OpenAI 风控强制塞这一步）— 找 Skip 按钮跳过
+                # /add-phone 页（OpenAI 风控强制塞这一步）— 邮箱账号优先直接接码完成。
                 if "/add-phone" in cur or "phone-number" in cur:
-                    if not getattr(page, "_addphone_dumped", False):
-                        try:
-                            _safe_screenshot(page, "/tmp/rt_addphone.png")
-                            btns = page.evaluate("""
-                                () => Array.from(document.querySelectorAll('button,a[role=button],a,[role=button]')).map(b => ({
-                                    text: (b.innerText||'').trim().slice(0,40),
-                                    href: b.href||'',
-                                    testid: b.getAttribute('data-testid')||'',
-                                    type: b.getAttribute('type')||'',
-                                    tag: b.tagName
-                                })).filter(b => b.text || b.testid)
-                            """)
-                            _log(f"      [RT] add-phone 按钮列表: {btns}")
-                            page._addphone_dumped = True
-                        except Exception:
-                            pass
-                    skipped = False
-                    for sel in [
-                        'a:has-text("Skip")', 'button:has-text("Skip")',
-                        'a:has-text("Not now")', 'button:has-text("Not now")',
-                        'a:has-text("Maybe later")', 'button:has-text("Maybe later")',
-                        'a:has-text("Skip for now")', 'button:has-text("Skip for now")',
-                        '[data-testid*="skip"]',
-                        'a[href*="skip"]',
-                    ]:
-                        try:
-                            b = page.query_selector(sel)
-                            if b and b.is_visible():
-                                b.click()
-                                _log(f"      [RT] add-phone 跳过: {sel}")
-                                skipped = True
-                                time.sleep(2)
-                                break
-                        except Exception:
-                            pass
-                    # 找不到 Skip：OpenAI 强制要求 phone 验证，本次 OAuth 必失败。
-                    # 先重试 authorize：部分会话在 email OTP 后刷新授权链路可避开该分支。
-                    if not skipped and not getattr(page, "_addphone_retry_done", False):
-                        page._addphone_retry_done = True
-                        retry_state = _retry_rt_authorize_after_add_phone(page, auth_url, code_captured)
-                        if retry_state == "callback":
-                            break
-                        if retry_state == "moved":
-                            page._addphone_dumped = False
-                            time.sleep(1)
-                            continue
-                    # 仍被强制 phone：提前 break 避免 240s 空等（caller 通过无 callback 判失败）。
-                    if not skipped and not getattr(page, "_addphone_gaveup", False):
-                        page._addphone_gaveup = True
-                        _log("      [RT] add-phone 找不到 Skip 按钮，提前放弃避免 240s 空等")
+                    add_phone_outcome = _rt_handle_add_phone_page(
+                        page,
+                        auth_url=auth_url,
+                        code_captured=code_captured,
+                        login_identifier_type=login_identifier_type,
+                        email_add_phone_state=email_add_phone_state,
+                        proxy_url=proxy_url,
+                    )
+                    if add_phone_outcome == "callback":
+                        break
+                    if add_phone_outcome == "failed":
+                        return ""
+                    if add_phone_outcome == "submitted":
+                        phone_otp_fetched = False
+                        phone_otp_attempts = 0
+                        phone_last_otp = ""
+                        phone_ignored_codes = set()
+                        time.sleep(1)
+                        continue
+                    if add_phone_outcome in ("skipped", "moved"):
+                        time.sleep(1)
+                        continue
+                    if add_phone_outcome == "break":
                         break
                 # Codex consent 授权页 — 自动点 Authorize
                 if "/consent" in cur or "/authorize" in cur:
@@ -7446,13 +14332,16 @@ def _exchange_refresh_token_with_session(email: str, password: str, mail_cfg: di
         _log(f"      [RT] callback 无 code: {cb_url[:150]}")
         return ""
     _log(f"      [RT] 获得 code，POST /oauth/token 换 refresh_token ...")
-    return _exchange_oauth_code_for_refresh_token(
+    rt_value = _exchange_oauth_code_for_refresh_token(
         codex_client_id=codex_client_id,
         code=code,
         codex_redirect=codex_redirect,
         verifier=verifier,
         proxy_url=proxy_url,
     )
+    if rt_value and login_identifier_type == "email":
+        _rt_persist_email_bound_usms8_phone(login_email, email_add_phone_state)
+    return rt_value
 
 
 def _paypal_browser_authorize(
@@ -9329,11 +16218,19 @@ def poll_result(session: requests.Session, pk: str, session_id: str, stripe_ver:
     }
 
     _log("[6/6] 轮询支付结果 ...")
-    for attempt in range(30):
+    attempt = 0
+    # Stripe can keep a just-submitted checkout in processing longer than 60s;
+    # only terminal states should end this poll loop.
+    while True:
+        attempt += 1
         time.sleep(2)
-        _log_request("GET", url, params=params, tag=f"[6/6] poll({attempt+1}/30)")
-        resp = session.get(url, params=params, headers=_stripe_headers())
-        _log_response(resp, tag=f"[6/6] poll({attempt+1}/30)")
+        _log_request("GET", url, params=params, tag=f"[6/6] poll({attempt})")
+        try:
+            resp = session.get(url, params=params, headers=_stripe_headers())
+        except Exception as exc:
+            _log(f"      poll 请求异常，继续无限重试: {str(exc)[:160]}")
+            continue
+        _log_response(resp, tag=f"[6/6] poll({attempt})")
         if resp.status_code != 200:
             _log(f"      poll 返回 {resp.status_code}, 重试 ...")
             continue
@@ -9358,9 +16255,7 @@ def poll_result(session: requests.Session, pk: str, session_id: str, stripe_ver:
             _log_raw(f"  完整 poll 响应: {json.dumps(data, ensure_ascii=False, indent=4)}")
             return data
 
-        _log(f"      state={state}, payment_status={payment_status} ({attempt + 1}/30)")
-
-    raise TimeoutError("轮询超时 (60s)")
+        _log(f"      state={state}, payment_status={payment_status} (poll #{attempt})")
 
 
 
@@ -9938,6 +16833,7 @@ def run(
     fresh_only: bool = False,
     offline_replay: bool = False,
     local_mock: bool = False,
+    open_checkout_only: bool = False,
     use_paypal: bool = False,
     use_gopay: bool = False,
     gopay_otp_file: str = "",
@@ -10039,6 +16935,12 @@ def run(
     _log(f"  地址: {addr.get('line1', '')} ({addr.get('country', '')})")
     _log(f"  配置文件: {resolved_config_path}")
     _log(f"{'='*60}\n")
+
+    if open_checkout_only:
+        proxy_url = _build_proxy_url_from_cfg(cfg.get("proxy")) if cfg.get("proxy") else ""
+        result = _open_checkout_url_in_configured_browser(checkout_input, cfg, proxy_url=proxy_url)
+        _log(f"\n日志已保存到: {LOG_FILE}")
+        return result
 
     if (cfg.get("offline_replay") or {}).get("enabled", False):
         return _run_offline_replay(
@@ -10769,6 +17671,7 @@ def main():
     parser.add_argument("--token", default="", help="手动传入 hCaptcha token (跳过打码平台)")
     parser.add_argument("--fresh", action="store_true", help="忽略传入 session，先生成 fresh checkout")
     parser.add_argument("--fresh-only", action="store_true", help="只生成并输出 fresh checkout URL")
+    parser.add_argument("--open-checkout-only", action="store_true", help="只用配置的浏览器打开传入 checkout 长链接")
     parser.add_argument(
         "--offline-replay",
         action="store_true",
@@ -10809,6 +17712,7 @@ def main():
             manual_token=args.token,
             force_fresh=args.fresh,
             fresh_only=args.fresh_only,
+            open_checkout_only=args.open_checkout_only,
             offline_replay=args.offline_replay,
             local_mock=args.local_mock,
             use_paypal=args.paypal,

@@ -253,9 +253,18 @@ def _is_permanent_account_failure(error: str) -> bool:
         marker in text
         for marker in (
             "account_deactivated",
+            "deleted or deactivated",
+            "do not have an account",
             "account deactivated",
             "account disabled",
             "account suspended",
+            "invalid_grant",
+            "aadsts70000",
+            "refresh_token is not valid",
+            "refresh_token' or 'assertion' is not valid",
+            "invalid refresh token",
+            "refresh token has expired",
+            "refresh token has been revoked",
         )
     )
 
@@ -271,7 +280,10 @@ def release_account(email: str, *, success: bool, error: str = "") -> bool:
         if account.get("email") != target:
             continue
         permanent_failure = (not success) and _is_permanent_account_failure(error)
-        account["status"] = USED if success else (FAILED if permanent_failure else AVAILABLE)
+        # Do not resurrect a credential that a child process already proved bad.
+        current_status = _text(account.get("status")).lower()
+        keep_failed = (not success) and current_status == FAILED
+        account["status"] = USED if success else (FAILED if permanent_failure or keep_failed else AVAILABLE)
         account["last_error"] = "" if success else _text(error)
         account["updated_at"] = now
         account.pop("checked_out_at", None)

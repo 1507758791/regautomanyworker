@@ -27,8 +27,9 @@ import re
 import hashlib
 import base64
 import secrets
-from typing import Optional
-from urllib.parse import urlparse, urlencode, parse_qs
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import parse_qsl, parse_qs, urlencode, urlparse, urlunparse
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,276 @@ def _mask_tail(value: str, keep: int = 4) -> str:
     if not text:
         return ""
     return f"***{text[-keep:]}" if len(text) > keep else "***"
+
+
+_TRACE_SENSITIVE_KEYS = {
+    "access_token",
+    "api_key",
+    "authorization",
+    "code",
+    "cookie",
+    "credential",
+    "csrf",
+    "csrf_token",
+    "id_token",
+    "login_secret",
+    "otp",
+    "passcode",
+    "password",
+    "refresh_token",
+    "session",
+    "session_token",
+    "state",
+    "token",
+}
+_TRACE_INTERESTING_RESOURCE_TYPES = {"document", "fetch", "xhr", "websocket", "other"}
+
+
+def _trace_enabled() -> bool:
+    flag = os.getenv("BROWSER_REG_TRACE", "1").strip().lower()
+    return flag not in {"0", "false", "no", "off"}
+
+
+def _trace_dir() -> Path:
+    return Path(os.getenv("BROWSER_REG_TRACE_DIR") or "output/browser_phone_trace").expanduser()
+
+
+def _trace_key_is_sensitive(key: str) -> bool:
+    lowered = str(key or "").lower()
+    return any(part in lowered for part in _TRACE_SENSITIVE_KEYS)
+
+
+def _trace_mask_scalar(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if not text:
+        return value
+    if "@" in text and re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", text):
+        return _mask_email(text)
+    digits = re.sub(r"\D", "", text)
+    if len(digits) >= 7 and len(digits) >= len(text) - 3:
+        return _mask_tail(text)
+    if len(text) > 600:
+        return text[:600] + f"...<truncated {len(text) - 600} chars>"
+    return value
+
+
+def _trace_sanitize(value: Any, key: str = "") -> Any:
+    if _trace_key_is_sensitive(key):
+        return "<redacted>"
+    if isinstance(value, dict):
+        return {str(k): _trace_sanitize(v, str(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_trace_sanitize(item, key) for item in value[:20]]
+    return _trace_mask_scalar(value)
+
+
+def _trace_parse_payload(raw: str | None) -> Any:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    parsed = parse_qsl(text, keep_blank_values=True)
+    if parsed:
+        return {k: v for k, v in parsed}
+    return _trace_mask_scalar(text)
+
+
+def _trace_sanitize_url(url: str) -> str:
+    parsed = urlparse(url or "")
+    if not parsed.query:
+        return url or ""
+    query = []
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        query.append((key, "<redacted>" if _trace_key_is_sensitive(key) else _trace_mask_scalar(value)))
+    return urlunparse(parsed._replace(query=urlencode(query, doseq=True)))
+
+
+def _trace_headers(headers: Any) -> dict[str, Any]:
+    if not isinstance(headers, dict):
+        return {}
+    return {str(k): _trace_sanitize(v, str(k)) for k, v in headers.items()}
+
+
+def _trace_compact(value: Any, max_len: int = 500) -> str:
+    if value in (None, "", {}):
+        return ""
+    try:
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    except Exception:
+        text = str(value)
+    return text if len(text) <= max_len else text[:max_len] + f"...<truncated {len(text) - max_len} chars>"
+
+
+class BrowserNetworkTrace:
+    def __init__(self, label: str):
+        self.enabled = _trace_enabled()
+        self.label = label
+        self.path: Path | None = None
+        self._fh = None
+        self._seq = 0
+        self._request_seq: dict[int, int] = {}
+        self._records: list[dict[str, Any]] = []
+
+    def attach(self, ctx) -> "BrowserNetworkTrace":
+        if not self.enabled:
+            return self
+        out_dir = _trace_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        self.path = out_dir / f"{self.label}-{stamp}-{os.getpid()}.jsonl"
+        self._fh = self.path.open("a", encoding="utf-8")
+        # Hook the persistent browser context, not a single page, so modal
+        # redirects and newly-created pages stay in the same network trace.
+        ctx.on("request", self._on_request)
+        ctx.on("response", self._on_response)
+        logger.info("[browser-reg][trace] 浏览器网络接口录制已开启: %s", self.path)
+        return self
+
+    def close(self) -> None:
+        if not self.enabled:
+            return
+        try:
+            if self._fh:
+                self._fh.close()
+        finally:
+            self._fh = None
+        self._write_latest_files()
+
+    def _should_record(self, request) -> bool:
+        try:
+            resource_type = str(getattr(request, "resource_type", "") or "").lower()
+            if resource_type and resource_type not in _TRACE_INTERESTING_RESOURCE_TYPES:
+                return False
+            host = (urlparse(getattr(request, "url", "") or "").hostname or "").lower()
+            return host.endswith("openai.com") or host.endswith("chatgpt.com")
+        except Exception:
+            return False
+
+    def _next_seq(self, request) -> int:
+        rid = id(request)
+        seq = self._request_seq.get(rid)
+        if seq is not None:
+            return seq
+        self._seq += 1
+        self._request_seq[rid] = self._seq
+        return self._seq
+
+    def _on_request(self, request) -> None:
+        if not self._should_record(request):
+            return
+        try:
+            post_data = getattr(request, "post_data", None)
+            if callable(post_data):
+                post_data = post_data()
+            record = {
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "seq": self._next_seq(request),
+                "event": "request",
+                "method": getattr(request, "method", ""),
+                "url": _trace_sanitize_url(getattr(request, "url", "") or ""),
+                "resource_type": getattr(request, "resource_type", ""),
+                "headers": _trace_headers(getattr(request, "headers", {}) or {}),
+                "post": _trace_sanitize(_trace_parse_payload(post_data)),
+            }
+            self._write(record)
+        except Exception as exc:
+            logger.debug("[browser-reg][trace] request 记录失败: %s", exc)
+
+    def _on_response(self, response) -> None:
+        request = getattr(response, "request", None)
+        if request is None or not self._should_record(request):
+            return
+        try:
+            headers = getattr(response, "headers", {}) or {}
+            content_type = str(headers.get("content-type") or headers.get("Content-Type") or "").lower()
+            body: Any = ""
+            resource_type = str(getattr(request, "resource_type", "") or "").lower()
+            # Only read JSON API bodies. HTML documents and streams can be large
+            # or long-lived, and the request/response metadata already shows them.
+            if resource_type in {"fetch", "xhr", "other"} and "json" in content_type:
+                body = self._response_body(response)
+            record = {
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "seq": self._next_seq(request),
+                "event": "response",
+                "method": getattr(request, "method", ""),
+                "url": _trace_sanitize_url(getattr(response, "url", "") or getattr(request, "url", "") or ""),
+                "resource_type": getattr(request, "resource_type", ""),
+                "status": getattr(response, "status", 0),
+                "headers": _trace_headers(headers),
+                "body": _trace_sanitize(body),
+            }
+            self._write(record)
+        except Exception as exc:
+            logger.debug("[browser-reg][trace] response 记录失败: %s", exc)
+
+    def _response_body(self, response) -> Any:
+        try:
+            finished = getattr(response, "finished", None)
+            if callable(finished):
+                finished()
+        except Exception:
+            pass
+        try:
+            text_fn = getattr(response, "text", None)
+            text = text_fn() if callable(text_fn) else ""
+        except Exception as exc:
+            return f"<body unavailable: {str(exc)[:120]}>"
+        text = str(text or "")
+        parsed = _trace_parse_payload(text)
+        return parsed if parsed is not None else text
+
+    def _write(self, record: dict[str, Any]) -> None:
+        self._records.append(record)
+        if not self._fh:
+            return
+        self._fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        self._fh.flush()
+
+    def _write_latest_files(self) -> None:
+        if not self.path:
+            return
+        out_dir = self.path.parent
+        latest_jsonl = out_dir / "latest.jsonl"
+        latest_summary = out_dir / "latest-summary.md"
+        try:
+            latest_jsonl.write_text(self.path.read_text(encoding="utf-8"), encoding="utf-8")
+        except Exception:
+            pass
+        latest_summary.write_text(self._summary_markdown(), encoding="utf-8")
+        logger.info("[browser-reg][trace] 浏览器网络接口摘要: %s", latest_summary)
+
+    def _summary_markdown(self) -> str:
+        lines = [
+            "# Browser Phone Signup Network Trace",
+            "",
+            f"- raw: `{self.path}`",
+            f"- generated_at: `{time.strftime('%Y-%m-%d %H:%M:%S')}`",
+            "",
+            "## Sequence",
+            "",
+        ]
+        for record in self._records:
+            if record.get("event") == "request":
+                post = _trace_compact(record.get("post"))
+                lines.append(
+                    f"- #{record.get('seq')} REQUEST `{record.get('method')}` "
+                    f"`{record.get('url')}`"
+                    + (f" body `{post}`" if post else "")
+                )
+            elif record.get("event") == "response":
+                body = _trace_compact(record.get("body"))
+                lines.append(
+                    f"  - RESPONSE `{record.get('status')}`"
+                    + (f" body `{body}`" if body else "")
+                )
+        lines.append("")
+        return "\n".join(lines)
 
 
 def _gen_name() -> tuple[str, str]:
@@ -95,6 +366,11 @@ def _parse_proxy(proxy_url: str):
         "username": pp.username or "",
         "password": pp.password or "",
     }
+
+
+def _camoufox_geoip_enabled(cf_proxy) -> bool:
+    """Skip Camoufox's startup IP probe when a proxy is already configured."""
+    return not bool(cf_proxy)
 
 
 def _page_text(page) -> str:
@@ -2463,6 +2739,7 @@ def browser_register_phone(cfg, mail_provider) -> dict:
     cf_proxy = _parse_proxy(getattr(cfg, "proxy", "") or "")
     has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
     tmp_profile = tempfile.mkdtemp(prefix="chatgpt_phone_reg_")
+    trace = BrowserNetworkTrace("browser-phone")
     logger.info(f"[browser-reg][phone] 临时 profile: {tmp_profile}")
     try:
         with Camoufox(
@@ -2473,9 +2750,10 @@ def browser_register_phone(cfg, mail_provider) -> dict:
             os="windows",
             screen=Screen(max_width=1920, max_height=1080),
             proxy=cf_proxy,
-            geoip=True,
+            geoip=_camoufox_geoip_enabled(cf_proxy),
             locale="en-US",
         ) as ctx:
+            trace.attach(ctx)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             _open_signup_entry(page)
             _dismiss_google_onetap(page)
@@ -2569,6 +2847,7 @@ def browser_register_phone(cfg, mail_provider) -> dict:
             pass
         raise
     finally:
+        trace.close()
         try:
             shutil.rmtree(tmp_profile, ignore_errors=True)
         except Exception:
@@ -2631,7 +2910,7 @@ def browser_register(cfg, mail_provider) -> dict:
             os="windows",
             screen=Screen(max_width=1920, max_height=1080),
             proxy=cf_proxy,
-            geoip=True,
+            geoip=_camoufox_geoip_enabled(cf_proxy),
             locale="en-US",
         ) as ctx:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()

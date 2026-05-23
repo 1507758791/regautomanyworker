@@ -1,6 +1,8 @@
 import asyncio
 import json
 import secrets
+from typing import Union
+
 from fastapi import APIRouter, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
@@ -10,11 +12,15 @@ from .. import email_otp, wa_relay
 from ..config_health import build_config_health, health_error_message
 
 router = APIRouter(prefix="/api/run", tags=["run"])
+EXTERNAL_RT_ALLOWED_DOMAINS = {"icloud.com", "me.com", "mac.com"}
 
 
 class StartRequest(BaseModel):
     mode: str = Field(pattern="^(single|batch|self_dealer|daemon|free_register|free_backfill_rt)$")
+    payment_method: str = "both"
     paypal: bool = True
+    paypal_link_only: bool = True
+    paypal_open_link: bool = True
     batch: int = 0
     workers: int = 3
     self_dealer: int = 0
@@ -37,12 +43,28 @@ class StartRequest(BaseModel):
     phone_resend_attempts: int = 4
     phone_replacement_limit: int = 3
     phone_manual_number: str = ""
+    manual_phone_otp_text: str = ""
+    usms8_num: int = 2
+    usms8_expiry: int = 1
+    usms8_prefix: str = "1581"
     # 选中账号定向操作：配合 pay_only 或 rt_only
     target_emails: list[str] = []
     rt_only: bool = False
+    # 选中补 RT 的纯邮箱模式：不启用手机号登录、add-phone、usms8 或手动手机号池。
+    rt_email_only: bool = False
+    # 选中补 accessToken：只登录并把 access_token 写回账号库存，不支付也不补 RT。
+    access_token_only: bool = False
+    # 外部已注册邮箱补 RT：不依赖库存选中账号，不走支付。
+    external_rt_only: bool = False
+    external_rt_emails: Union[list[str], str] = []
+    external_rt_password: str = "zdl6630441.."
     # pay_only 手动指定现有账号登录，不写入磁盘配置。
     manual_login_email: str = ""
     manual_login_password: str = ""
+    # Camoufox 打开 PayPal checkout 后使用的手机号接码池和信用卡池。
+    paypal_checkout_sms_text: str = ""
+    paypal_checkout_card_pool_text: str = ""
+    paypal_checkout_card_use_limit: int = 1
 
 
 class OTPRequest(BaseModel):
@@ -61,6 +83,63 @@ def _check_relay_token(token: str = "", x_wa_relay_token: str = "") -> None:
         raise HTTPException(status_code=403, detail="invalid relay token")
 
 
+def _validate_external_rt_payload(payload: dict) -> None:
+    if not payload.get("external_rt_only"):
+        return
+    emails = payload.get("external_rt_emails") or []
+    if not emails:
+        raise HTTPException(status_code=400, detail="外部邮箱列表不能为空")
+    if len(emails) > 500:
+        raise HTTPException(status_code=400, detail="单次最多 500 个外部邮箱")
+    for item in emails:
+        text = str(item or "").strip()
+        if not text or any(ch.isspace() for ch in text) or "," in text or "@" not in text:
+            raise HTTPException(status_code=400, detail=f"外部邮箱格式错误: {text or '(空)'}")
+        domain = text.rsplit("@", 1)[-1].lower()
+        if domain not in EXTERNAL_RT_ALLOWED_DOMAINS:
+            raise HTTPException(status_code=400, detail=f"外部补 RT 只支持 iCloud 邮箱: {text}")
+
+
+def _selected_target_emails(payload: dict | None) -> list[str]:
+    """Accept selected-account targets from JSON arrays or comma text used by previews."""
+    if not payload:
+        return []
+    raw_targets = payload.get("target_emails") or []
+    if isinstance(raw_targets, str):
+        raw_targets = raw_targets.split(",")
+    return [str(item or "").strip() for item in raw_targets if str(item or "").strip()]
+
+
+def _validate_access_token_only_payload(raw_payload: dict, payload: dict) -> None:
+    """Reject access-token starts unless they stay isolated to selected email login."""
+    if not raw_payload.get("access_token_only") and not payload.get("access_token_only"):
+        return
+    targets = _selected_target_emails(payload) or _selected_target_emails(raw_payload)
+    if not targets:
+        raise HTTPException(status_code=400, detail="选中补 accessToken 需要至少选择 1 个账号")
+    if not payload.get("access_token_only"):
+        raise HTTPException(status_code=409, detail="accessToken 补取未进入专用模式，请刷新/重启 WebUI 后重试")
+    forbidden = [
+        flag for flag in (
+            "paypal", "paypal_link_only", "paypal_open_link", "gopay",
+            "pay_only", "register_only", "rt_only", "rt_email_only", "external_rt_only",
+        )
+        if payload.get(flag)
+    ]
+    if forbidden:
+        raise HTTPException(status_code=409, detail="accessToken 补取配置未隔离，请刷新/重启 WebUI 后重试")
+
+
+def _require_external_rt_textarea_snapshot(payload: dict) -> None:
+    if not payload.get("external_rt_only"):
+        return
+    if not isinstance(payload.get("external_rt_emails"), str):
+        raise HTTPException(
+            status_code=409,
+            detail="外部补 RT 需要读取当前输入框原文；页面版本较旧，请强制刷新页面后重试",
+        )
+
+
 @router.get("/status")
 def get_status(user: str = CurrentUser):
     return runner.status()
@@ -68,7 +147,11 @@ def get_status(user: str = CurrentUser):
 
 @router.post("/start")
 def start(req: StartRequest, user: str = CurrentUser):
-    payload = runner.normalize_start_payload(req.model_dump())
+    raw_payload = req.model_dump()
+    _require_external_rt_textarea_snapshot(raw_payload)
+    payload = runner.normalize_start_payload(raw_payload)
+    _validate_access_token_only_payload(raw_payload, payload)
+    _validate_external_rt_payload(payload)
     if payload["mode"] == "batch" and payload["batch"] < 1:
         raise HTTPException(status_code=400, detail="batch 模式下批次数必须 ≥ 1")
     if payload["mode"] == "self_dealer" and payload["self_dealer"] < 1:
@@ -84,6 +167,8 @@ def start(req: StartRequest, user: str = CurrentUser):
         )
     try:
         return runner.start(**payload)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except RuntimeError as e:
         raise HTTPException(status_code=409, detail=str(e))
 
@@ -186,10 +271,21 @@ async def stream(user: str = CurrentUser):
 @router.post("/preview")
 def preview(req: StartRequest, user: str = CurrentUser):
     """干跑：只返命令行不实际启动。"""
-    payload = runner.normalize_start_payload(req.model_dump())
+    raw_payload = req.model_dump()
+    _require_external_rt_textarea_snapshot(raw_payload)
+    payload = runner.normalize_start_payload(raw_payload)
+    _validate_access_token_only_payload(raw_payload, payload)
+    _validate_external_rt_payload(payload)
     cmd = runner.build_cmd(
         payload["mode"], payload["paypal"], payload["batch"], payload["workers"], payload["self_dealer"],
         payload["register_only"], payload["pay_only"], gopay=payload["gopay"], count=payload["count"],
         target_emails=payload.get("target_emails"), rt_only=payload.get("rt_only", False),
+        rt_email_only=payload.get("rt_email_only", False),
+        access_token_only=payload.get("access_token_only", False),
+        external_rt_only=payload.get("external_rt_only", False),
+        external_rt_emails=payload.get("external_rt_emails"),
+        external_rt_password=payload.get("external_rt_password", ""),
+        paypal_link_only=payload.get("paypal_link_only", False),
+        paypal_open_link=payload.get("paypal_open_link", False),
     )
     return {"cmd": cmd, "cmd_str": " ".join(cmd)}

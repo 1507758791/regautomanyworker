@@ -2,11 +2,14 @@
 
 import json
 import logging
+import os
 import re
 import time
 import urllib.parse
 from dataclasses import dataclass
 from typing import Any
+
+import requests
 
 from http_client import create_http_session
 
@@ -77,7 +80,88 @@ class HeroSmsProvider:
         self.activation_retry_rounds = max(1, _num(getattr(cfg, "activation_retry_rounds", 3), 3))
         self.activation_retry_delay_ms = max(250, _num(getattr(cfg, "activation_retry_delay_ms", 2000), 2000))
         self.manual_phone_number = _text(getattr(cfg, "manual_phone_number", ""))
-        self._session = create_http_session(proxy=_text(http_proxy) or None, impersonate="chrome136")
+        self._http_proxy = _text(http_proxy)
+        self._http_backend = (
+            _text(getattr(cfg, "http_backend", ""))
+            or _text(os.getenv("HERO_SMS_HTTP_BACKEND", ""))
+            or "requests"
+        ).lower()
+        # HeroSMS is a small API endpoint. Standard requests is more stable here;
+        # curl_cffi remains available as an explicit or fallback backend.
+        self._session = None
+        if self._http_backend == "curl":
+            self._session = create_http_session(proxy=self._http_proxy or None, impersonate="chrome136")
+
+    @staticmethod
+    def _is_curl_tls_failure(exc: Exception) -> bool:
+        """Recognize libcurl TLS failures that are unrelated to HeroSMS API state."""
+        text = str(exc).lower()
+        return "curl: (35)" in text or "tls connect error" in text or "invalid library" in text
+
+    @staticmethod
+    def _redact_sensitive_text(value: Any) -> str:
+        """Hide HeroSMS credentials before an exception is shown in logs or UI."""
+        text = _text(value)
+        if not text:
+            return ""
+        return re.sub(r"(?i)(api_key=)[^&\s)]+", r"\1***", text)
+
+    @classmethod
+    def _exception_summary(cls, exc: Exception) -> str:
+        """Include the exception chain while keeping URLs safe to display."""
+        parts: list[str] = []
+        seen: set[int] = set()
+        current: BaseException | None = exc
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            text = cls._redact_sensitive_text(str(current))
+            parts.append(f"{current.__class__.__name__}: {text}" if text else current.__class__.__name__)
+            current = current.__cause__ or current.__context__
+        return " | caused by ".join(parts)
+
+    @staticmethod
+    def _is_ssl_transport_failure(value: Any) -> bool:
+        """Detect transient HeroSMS TLS failures that need a longer cool-down."""
+        text = _text(value).lower()
+        return "sslerror" in text or "tls connect error" in text or "invalid library" in text
+
+    def _requests_get(self, url: str, *, headers: dict, timeout: int):
+        """Use requests for HeroSMS with short retries for transient route drops."""
+        last_exc: Exception | None = None
+        for attempt in range(1, 4):
+            session = requests.Session()
+            session.trust_env = False
+            if self._http_proxy:
+                proxy = self._http_proxy
+                if proxy.startswith("socks5://"):
+                    proxy = "socks5h://" + proxy[len("socks5://"):]
+                session.proxies = {"https": proxy, "http": proxy}
+            try:
+                return session.get(url, headers=headers, timeout=timeout)
+            except Exception as exc:
+                last_exc = exc
+                try:
+                    session.close()
+                except Exception:
+                    pass
+                if attempt >= 3:
+                    break
+                delay = float(attempt)
+                logger.warning(
+                    "[herosms] requests 传输失败(第 %s/3 次)，%.1fs 后重试: %s",
+                    attempt,
+                    delay,
+                    self._exception_summary(exc)[:260],
+                )
+                time.sleep(delay)
+        assert last_exc is not None
+        raise last_exc
+
+    def _curl_get(self, url: str, *, headers: dict, timeout: int):
+        """Lazily create curl_cffi only when requested or when requests fails."""
+        if self._session is None:
+            self._session = create_http_session(proxy=self._http_proxy or None, impersonate="chrome136")
+        return self._session.get(url, headers=headers, timeout=timeout)
 
     @staticmethod
     def _normalize_country_fallback(value: Any) -> list[dict[str, Any]]:
@@ -125,6 +209,17 @@ class HeroSmsProvider:
         return _text(payload)
 
     @staticmethod
+    def normalize_phone_number(value: Any) -> str:
+        """Keep HeroSMS numbers in E.164 form for OpenAI's phone auth state."""
+        text = _text(value).replace(" ", "")
+        if not text:
+            return ""
+        if text.startswith("+"):
+            return "+" + re.sub(r"\D", "", text)
+        digits = re.sub(r"\D", "", text)
+        return f"+{digits}" if digits else ""
+
+    @staticmethod
     def parse_activation_payload(payload: Any, *, country_id: int, country_label: str,
                                  service_code: str = "dr") -> PhoneActivation:
         if isinstance(payload, dict):
@@ -139,7 +234,7 @@ class HeroSmsProvider:
             if activation_id and phone_number:
                 return PhoneActivation(
                     activation_id=activation_id,
-                    phone_number=phone_number,
+                    phone_number=HeroSmsProvider.normalize_phone_number(phone_number),
                     country_id=country_id,
                     country_label=country_label,
                     service_code=service_code,
@@ -152,7 +247,7 @@ class HeroSmsProvider:
             raise RuntimeError(f"HeroSMS 未返回手机号订单: {text or 'empty response'}")
         return PhoneActivation(
             activation_id=_text(match.group(1)),
-            phone_number=_text(match.group(2)),
+            phone_number=HeroSmsProvider.normalize_phone_number(match.group(2)),
             country_id=country_id,
             country_label=country_label,
             service_code=service_code,
@@ -210,9 +305,33 @@ class HeroSmsProvider:
             ),
         }
         try:
-            resp = self._session.get(url, headers=headers, timeout=20)
+            if self._http_backend == "curl":
+                resp = self._curl_get(url, headers=headers, timeout=20)
+            else:
+                resp = self._requests_get(url, headers=headers, timeout=20)
         except Exception as exc:
-            raise RuntimeError(f"HeroSMS 请求失败: {exc}") from exc
+            if self._http_backend == "curl":
+                if not self._is_curl_tls_failure(exc):
+                    raise RuntimeError(f"HeroSMS 请求失败: {self._exception_summary(exc)}") from exc
+                logger.warning("[herosms] curl TLS 失败，改用 requests 兜底: %s", self._exception_summary(exc)[:260])
+                try:
+                    resp = self._requests_get(url, headers=headers, timeout=20)
+                except Exception as fallback_exc:
+                    raise RuntimeError(
+                        "HeroSMS 请求失败: "
+                        f"{self._exception_summary(exc)}; "
+                        f"requests 兜底也失败: {self._exception_summary(fallback_exc)}"
+                    ) from fallback_exc
+            else:
+                logger.warning("[herosms] requests 连续失败，改用 curl_cffi 兜底: %s", self._exception_summary(exc)[:260])
+                try:
+                    resp = self._curl_get(url, headers=headers, timeout=20)
+                except Exception as fallback_exc:
+                    raise RuntimeError(
+                        "HeroSMS 请求失败: "
+                        f"requests={self._exception_summary(exc)}; "
+                        f"curl_cffi 兜底也失败: {self._exception_summary(fallback_exc)}"
+                    ) from fallback_exc
 
         body = getattr(resp, "text", "") or ""
         payload = self.parse_payload(body)
@@ -286,6 +405,10 @@ class HeroSmsProvider:
                                 raise
                             if not self.is_no_numbers(payload) and "未返回手机号订单" not in last_error:
                                 logger.warning("[herosms] acquire failed: %s", last_error[:200])
+                            if self._is_ssl_transport_failure(last_error):
+                                # TLS failures often persist for a short window in the local route/TUN layer.
+                                logger.warning("[herosms] SSL/TLS 传输失败，暂停 60s 后继续尝试")
+                                time.sleep(60)
             if round_index + 1 < self.activation_retry_rounds:
                 time.sleep(self.activation_retry_delay_ms / 1000.0)
         raise RuntimeError(f"HeroSMS 暂无可用号码: {last_error or 'NO_NUMBERS'}")
@@ -356,7 +479,7 @@ class HeroSmsProvider:
             if activation_id and phone_number:
                 return PhoneActivation(
                     activation_id=activation_id,
-                    phone_number=phone_number,
+                    phone_number=self.normalize_phone_number(phone_number),
                     country_id=activation.country_id,
                     country_label=activation.country_label,
                     service_code=activation.service_code or self.service_code,

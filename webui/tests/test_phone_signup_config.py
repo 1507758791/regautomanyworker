@@ -130,7 +130,54 @@ def test_herosms_provider_parses_access_number_and_status_code():
     assert herosms.HeroSmsProvider.extract_code({"sms": {"code": "654321"}}) == "654321"
 
 
-def test_herosms_provider_uses_browser_fingerprint_session(monkeypatch):
+def test_herosms_provider_normalizes_phone_number_to_e164():
+    herosms = _load_reg_module("herosms_provider_phone_normalize_test", "herosms_provider.py")
+
+    activation = herosms.HeroSmsProvider.parse_activation_payload(
+        "ACCESS_NUMBER:12345:447700900123",
+        country_id=16,
+        country_label="United Kingdom",
+    )
+    assert activation.phone_number == "+447700900123"
+
+    activation = herosms.HeroSmsProvider.parse_activation_payload(
+        {"activationId": "12346", "phoneNumber": "447700900124"},
+        country_id=16,
+        country_label="United Kingdom",
+    )
+    assert activation.phone_number == "+447700900124"
+
+
+def test_herosms_provider_uses_requests_before_curl_by_default(monkeypatch):
+    herosms = _load_reg_module("herosms_provider_requests_first_test", "herosms_provider.py")
+    calls = {}
+
+    class FakeResponse:
+        status_code = 403
+        text = '{"title":"BLOCKED","details":"cf 1010"}'
+        reason = "Forbidden"
+
+    class FakeSession:
+        def get(self, url, headers=None, timeout=None):
+            calls["url"] = url
+            calls["headers"] = headers or {}
+            calls["timeout"] = timeout
+            return FakeResponse()
+
+    monkeypatch.setattr(herosms, "create_http_session", lambda **_kwargs: pytest.fail("HeroSMS should avoid curl_cffi by default"))
+    monkeypatch.setattr(herosms.requests, "Session", lambda: FakeSession())
+    cfg = types.SimpleNamespace(api_key="hero-key")
+    provider = herosms.HeroSmsProvider(cfg)
+
+    with pytest.raises(RuntimeError, match="HeroSMS HTTP 403"):
+        provider.request("getBalance")
+
+    assert "api_key=hero-key" in calls["url"]
+    assert calls["headers"]["User-Agent"].startswith("Mozilla/5.0")
+    assert calls["timeout"] == 20
+
+
+def test_herosms_provider_can_force_curl_backend(monkeypatch):
     herosms = _load_reg_module("herosms_provider_http_test", "herosms_provider.py")
     calls = {}
 
@@ -146,6 +193,7 @@ def test_herosms_provider_uses_browser_fingerprint_session(monkeypatch):
             calls["timeout"] = timeout
             return FakeResponse()
 
+    monkeypatch.setenv("HERO_SMS_HTTP_BACKEND", "curl")
     monkeypatch.setattr(herosms, "create_http_session", lambda **kwargs: FakeSession())
     cfg = types.SimpleNamespace(api_key="hero-key")
     provider = herosms.HeroSmsProvider(cfg)
@@ -156,6 +204,138 @@ def test_herosms_provider_uses_browser_fingerprint_session(monkeypatch):
     assert "api_key=hero-key" in calls["url"]
     assert calls["headers"]["User-Agent"].startswith("Mozilla/5.0")
     assert calls["timeout"] == 20
+
+
+def test_herosms_provider_falls_back_to_requests_on_curl_tls_failure(monkeypatch):
+    herosms = _load_reg_module("herosms_provider_curl_tls_fallback_test", "herosms_provider.py")
+    calls = []
+
+    class BrokenCurlSession:
+        def get(self, url, headers=None, timeout=None):
+            calls.append(("curl", url, headers or {}, timeout))
+            raise RuntimeError("Failed to perform, curl: (35) TLS connect error: invalid library (0)")
+
+    class FakeRequestsResponse:
+        status_code = 200
+        text = "ACCESS_NUMBER:12345:+447700900123"
+        reason = "OK"
+
+    class FakeRequestsSession:
+        trust_env = True
+        proxies = {}
+
+        def get(self, url, headers=None, timeout=None):
+            calls.append(("requests", url, headers or {}, timeout))
+            return FakeRequestsResponse()
+
+    monkeypatch.setattr(herosms, "create_http_session", lambda **_kwargs: BrokenCurlSession())
+    monkeypatch.setattr(herosms.requests, "Session", lambda: FakeRequestsSession())
+    monkeypatch.setenv("HERO_SMS_HTTP_BACKEND", "curl")
+
+    provider = herosms.HeroSmsProvider(types.SimpleNamespace(api_key="hero-key"))
+    payload = provider.request("getNumber", service="dr", country=16)
+
+    assert payload == "ACCESS_NUMBER:12345:+447700900123"
+    assert calls[0][0] == "curl"
+    assert calls[1][0] == "requests"
+    assert calls[1][3] == 20
+
+
+def test_herosms_provider_retries_requests_transport_before_curl(monkeypatch):
+    herosms = _load_reg_module("herosms_provider_requests_retry_test", "herosms_provider.py")
+    calls = []
+    sleeps = []
+
+    class FakeResponse:
+        status_code = 200
+        text = "ACCESS_NUMBER:12345:+447700900123"
+        reason = "OK"
+
+    class FlakyRequestsSession:
+        trust_env = True
+        proxies = {}
+
+        def get(self, url, headers=None, timeout=None):
+            calls.append(("requests", url, timeout))
+            if len(calls) < 3:
+                raise herosms.requests.exceptions.ConnectionError("temporary route failure")
+            return FakeResponse()
+
+    monkeypatch.setattr(herosms.requests, "Session", lambda: FlakyRequestsSession())
+    monkeypatch.setattr(herosms.time, "sleep", lambda seconds: sleeps.append(seconds))
+    monkeypatch.setattr(herosms, "create_http_session", lambda **_kwargs: pytest.fail("curl fallback should wait for requests retries"))
+
+    provider = herosms.HeroSmsProvider(types.SimpleNamespace(api_key="hero-key"))
+    payload = provider.request("getNumber", service="dr", country=16)
+
+    assert payload == "ACCESS_NUMBER:12345:+447700900123"
+    assert [call[0] for call in calls] == ["requests", "requests", "requests"]
+    assert sleeps == [1.0, 2.0]
+
+
+def test_herosms_provider_redacts_api_key_in_transport_errors(monkeypatch):
+    herosms = _load_reg_module("herosms_provider_redacted_error_test", "herosms_provider.py")
+
+    class BrokenRequestsSession:
+        trust_env = True
+        proxies = {}
+
+        def get(self, url, headers=None, timeout=None):
+            raise herosms.requests.exceptions.ConnectionError(
+                f"Max retries exceeded with url: {url}"
+            )
+
+    class BrokenCurlSession:
+        def get(self, url, headers=None, timeout=None):
+            raise RuntimeError(f"curl failed for {url}")
+
+    monkeypatch.setattr(herosms.requests, "Session", lambda: BrokenRequestsSession())
+    monkeypatch.setattr(herosms, "create_http_session", lambda **_kwargs: BrokenCurlSession())
+    monkeypatch.setattr(herosms.time, "sleep", lambda _seconds: None)
+
+    provider = herosms.HeroSmsProvider(types.SimpleNamespace(api_key="secret-hero-key"))
+    with pytest.raises(RuntimeError) as excinfo:
+        provider.request("getBalance")
+
+    message = str(excinfo.value)
+    assert "secret-hero-key" not in message
+    assert "api_key=***" in message
+    assert "ConnectionError" in message
+
+
+def test_herosms_provider_pauses_after_ssl_acquire_failure(monkeypatch):
+    herosms = _load_reg_module("herosms_provider_ssl_cooldown_test", "herosms_provider.py")
+    sleeps = []
+    actions = []
+
+    cfg = types.SimpleNamespace(
+        api_key="hero-key",
+        country_id=4,
+        country_label="Philippines",
+        max_price=None,
+        preferred_price=None,
+        activation_retry_rounds=1,
+    )
+    provider = herosms.HeroSmsProvider(cfg)
+
+    def fake_request(action, **params):
+        actions.append((action, params))
+        if len(actions) == 1:
+            raise RuntimeError(
+                "HeroSMS 请求失败: requests=SSLError: HTTPSConnectionPool(host='hero-sms.com', "
+                "port=443): Max retries exceeded with url: /stubs/handler_api.php?"
+                "api_key=***&action=getNumberV2&service=dr&country=4"
+            )
+        return "ACCESS_NUMBER:12345:+639170000000"
+
+    monkeypatch.setattr(provider, "request", fake_request)
+    monkeypatch.setattr(herosms.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    activation = provider.acquire_number()
+
+    assert activation.phone_number == "+639170000000"
+    assert [action for action, _params in actions] == ["getNumber", "getNumberV2"]
+    assert sleeps == [60]
 
 
 def test_phone_signup_acquires_sms_before_creating_mailbox(monkeypatch):

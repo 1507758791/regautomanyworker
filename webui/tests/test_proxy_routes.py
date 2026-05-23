@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import pytest
 
 
 def _login(client):
@@ -135,6 +136,36 @@ def test_rotate_webshare_ip_force_bypasses_cooldown(monkeypatch):
     out = pl._rotate_webshare_ip(cfg, team_client=None, force=True)
     assert out is new_px
     assert pl._LAST_ROTATE_PX is new_px
+
+
+def test_rotate_webshare_ip_requires_quota_for_whole_proxy_list(monkeypatch):
+    """Webshare refresh consumes one replacement per proxy in the current pool."""
+    import pipeline as pl
+
+    monkeypatch.setattr(pl, "_LAST_ROTATE_TS", 0)
+    monkeypatch.setattr(pl, "_LAST_ROTATE_PX", None)
+
+    class FakeClient:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def get_replacement_quota(self):
+            return {"available": 10, "total": 10, "used": 0}
+
+        def get_proxy_count(self):
+            return 100
+
+        def refresh_pool(self, country=""):
+            raise AssertionError("refresh_pool should not be called when quota is short")
+
+    monkeypatch.setattr(pl, "WebshareClient", FakeClient)
+
+    cfg = {"webshare": {"enabled": True, "api_key": "fake", "rotate_cooldown_s": 0}}
+    with pytest.raises(pl.WebshareQuotaExhausted) as exc:
+        pl._rotate_webshare_ip(cfg, team_client=None, force=True)
+
+    assert "available=10" in str(exc.value)
+    assert "proxy_count=100" in str(exc.value)
 
 
 def test_proxy_rotate_returns_402_on_quota_exhausted(client, tmp_path, monkeypatch):

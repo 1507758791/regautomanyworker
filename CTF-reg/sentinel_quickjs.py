@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import subprocess
 import tempfile
 import uuid
@@ -43,10 +44,28 @@ logger = logging.getLogger(__name__)
 SENTINEL_VERSION = "20260219f9f6"
 SENTINEL_SDK_URL = f"https://sentinel.openai.com/sentinel/{SENTINEL_VERSION}/sdk.js"
 SENTINEL_REQ_URL = "https://sentinel.openai.com/backend-api/sentinel/req"
+DEFAULT_SENTINEL_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) "
+    "Gecko/20100101 Firefox/135.0"
+)
+_NODE_BINARY_CANDIDATES = (
+    "/opt/homebrew/bin/node",
+    "/usr/local/bin/node",
+    "/opt/local/bin/node",
+)
 
 
 def _resolve_node_binary() -> str:
-    return (os.getenv("OPENAI_SENTINEL_NODE_PATH", "") or "").strip() or "node"
+    configured = (os.getenv("OPENAI_SENTINEL_NODE_PATH", "") or "").strip()
+    if configured:
+        return configured
+    found = shutil.which("node")
+    if found:
+        return found
+    for candidate in _NODE_BINARY_CANDIDATES:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return "node"
 
 
 def _quickjs_script_path() -> Path:
@@ -165,6 +184,7 @@ def _fetch_sentinel_challenge(
     flow: str,
     request_p: str,
     timeout_ms: int,
+    user_agent: str,
 ) -> dict:
     body = {"p": request_p, "id": device_id, "flow": flow}
     resp = session.post(
@@ -176,7 +196,8 @@ def _fetch_sentinel_challenge(
             "content-type": "text/plain;charset=UTF-8",
             "accept": "*/*",
             "accept-encoding": "gzip, deflate, br, zstd",
-            "accept-language": "zh-CN,zh;q=0.9",
+            "accept-language": "en-US,en;q=0.5",
+            "user-agent": user_agent,
             "sec-fetch-dest": "empty",
             "sec-fetch-mode": "cors",
             "sec-fetch-site": "same-origin",
@@ -196,6 +217,7 @@ def get_sentinel_token_via_quickjs(
     device_id: str,
     *,
     flow: str = "authorize_continue",
+    user_agent: str | None = None,
     timeout_ms: int = 45000,
     log: Optional[Callable[[str], None]] = None,
 ) -> Optional[str]:
@@ -210,6 +232,7 @@ def get_sentinel_token_via_quickjs(
         return None
 
     did = str(device_id or uuid.uuid4())
+    ua = (user_agent or DEFAULT_SENTINEL_UA).strip()
     try:
         sdk_file = _ensure_sdk_file(session, timeout_ms)
 
@@ -217,7 +240,12 @@ def get_sentinel_token_via_quickjs(
             action="requirements",
             sdk_file=sdk_file,
             quickjs_script=quickjs_script,
-            payload={"device_id": did},
+            payload={
+                "device_id": did,
+                "user_agent": ua,
+                "language": "en-US",
+                "languages": ["en-US", "en"],
+            },
             timeout_ms=timeout_ms,
         )
         request_p = str(requirements.get("request_p") or "").strip()
@@ -226,7 +254,12 @@ def get_sentinel_token_via_quickjs(
             return None
 
         challenge = _fetch_sentinel_challenge(
-            session, device_id=did, flow=flow, request_p=request_p, timeout_ms=timeout_ms,
+            session,
+            device_id=did,
+            flow=flow,
+            request_p=request_p,
+            timeout_ms=timeout_ms,
+            user_agent=ua,
         )
         c_value = str(challenge.get("token") or "").strip()
         if not c_value:
@@ -241,6 +274,9 @@ def get_sentinel_token_via_quickjs(
                 "device_id": did,
                 "request_p": request_p,
                 "challenge": challenge,
+                "user_agent": ua,
+                "language": "en-US",
+                "languages": ["en-US", "en"],
             },
             timeout_ms=timeout_ms,
         )

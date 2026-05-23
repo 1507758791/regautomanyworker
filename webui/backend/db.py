@@ -460,6 +460,57 @@ class Database:
             )
         return int(account["id"]) if cur.rowcount > 0 else 0
 
+    def update_latest_registered_account_auth_tokens(self, identifier: str, auth: dict,
+                                                     identifier_type: str = "") -> int:
+        """Update login auth fields for an existing account while preserving its refresh_token."""
+        account = self.find_latest_registered_account_by_identifier(identifier, identifier_type)
+        if not account or not isinstance(auth, dict):
+            return 0
+        allowed = ("session_token", "access_token", "device_id", "csrf_token", "id_token", "cookie_header")
+        updates = [(key, _text(auth.get(key))) for key in allowed if key in auth]
+        if not updates:
+            return 0
+        assignments = ", ".join(f"{key} = ?" for key, _value in updates)
+        values = [value for _key, value in updates]
+        values.append(int(account["id"]))
+        with self._conn() as c:
+            cur = c.execute(
+                f"UPDATE registered_accounts SET {assignments} WHERE id = ?",
+                values,
+            )
+        return int(account["id"]) if cur.rowcount > 0 else 0
+
+    def upsert_external_registered_email_refresh_token(self, email: str, password: str,
+                                                       refresh_token: str, ts: str = "") -> int:
+        """Insert or update an externally registered email account after RT capture."""
+        target = _email(email)
+        rt = _text(refresh_token)
+        if not target or not rt:
+            return 0
+        account = self.find_latest_registered_account(target)
+        if account:
+            with self._conn() as c:
+                cur = c.execute(
+                    """
+                    UPDATE registered_accounts
+                       SET password = ?, refresh_token = ?
+                     WHERE id = ?
+                    """,
+                    (_text(password), rt, int(account["id"])),
+                )
+            return int(account["id"]) if cur.rowcount > 0 else 0
+        self.add_registered_account({
+            "email": target,
+            "signup_method": "email",
+            "account_identifier_type": "email",
+            "account_identifier": target,
+            "ts": _text(ts) or time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "password": _text(password),
+            "refresh_token": rt,
+        })
+        account = self.find_latest_registered_account(target)
+        return int(account.get("id") or 0) if account else 0
+
     def update_registered_account_bound_email(self, account_id: int, email: str) -> bool:
         target = _email(email)
         if not account_id or not target:
@@ -472,6 +523,18 @@ class Database:
                  WHERE id = ?
                 """,
                 (target, target, int(account_id)),
+            )
+        return cur.rowcount > 0
+
+    def update_registered_account_phone_number(self, account_id: int, phone_number: str) -> bool:
+        """Attach an add-phone verified number to an existing email account row."""
+        target = _text(phone_number).strip()
+        if not account_id or not target:
+            return False
+        with self._conn() as c:
+            cur = c.execute(
+                "UPDATE registered_accounts SET phone_number = ? WHERE id = ?",
+                (target, int(account_id)),
             )
         return cur.rowcount > 0
 

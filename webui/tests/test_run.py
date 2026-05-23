@@ -1,8 +1,10 @@
 """Run controller tests — mock subprocess so we don't actually spawn pipeline."""
+import json
 import queue
 import sys
 import threading
 import time
+from pathlib import Path
 import pytest
 
 
@@ -25,7 +27,330 @@ def test_run_preview_single(client):
     assert r.status_code == 200
     body = r.json()
     assert "pipeline.py" in body["cmd_str"]
-    assert "--paypal" in body["cmd_str"]
+    assert "--paypal-link-only" in body["cmd"]
+    assert "--paypal-open-link" in body["cmd"]
+    assert "--paypal" not in body["cmd"]
+
+
+def test_run_preview_paypal_only_keeps_paypal_payment_flow(client):
+    _login(client)
+    r = client.post("/api/run/preview", json={
+        "mode": "single",
+        "payment_method": "paypal",
+        "paypal": True,
+        "paypal_link_only": True,
+        "paypal_open_link": True,
+    })
+    assert r.status_code == 200
+    body = r.json()
+    assert "--paypal" in body["cmd"]
+    assert "--paypal-link-only" not in body["cmd"]
+    assert "--paypal-open-link" not in body["cmd"]
+
+
+def test_run_preview_selected_pay_only_uses_dual_backup_link_flow(client):
+    _login(client)
+    r = client.post("/api/run/preview", json={
+        "mode": "single",
+        "payment_method": "both",
+        "paypal": True,
+        "pay_only": True,
+        "target_emails": ["selected@example.com"],
+    })
+    assert r.status_code == 200
+    body = r.json()
+    assert "--paypal-link-only" in body["cmd"]
+    assert "--paypal-open-link" in body["cmd"]
+    assert "--pay-only" in body["cmd"]
+    assert "--target-emails" in body["cmd"]
+    assert "selected@example.com" in body["cmd"]
+    assert "--paypal" not in body["cmd"]
+
+
+def test_run_preview_selected_access_token_only_uses_dedicated_flags(client):
+    _login(client)
+    r = client.post("/api/run/preview", json={
+        "mode": "single",
+        "payment_method": "both",
+        "paypal": True,
+        "access_token_only": True,
+        "target_emails": ["selected@example.com"],
+    })
+
+    assert r.status_code == 200
+    body = r.json()
+    assert "--access-token-only" in body["cmd"]
+    assert "--target-emails" in body["cmd"]
+    assert "selected@example.com" in body["cmd"]
+    assert "--paypal" not in body["cmd"]
+    assert "--rt-only" not in body["cmd"]
+    assert "--pay-only" not in body["cmd"]
+
+
+def test_run_preview_access_token_only_overrides_stale_payment_flags(client):
+    _login(client)
+    r = client.post("/api/run/preview", json={
+        "mode": "single",
+        "payment_method": "both",
+        "paypal": True,
+        "gopay": True,
+        "pay_only": True,
+        "rt_only": True,
+        "register_only": True,
+        "access_token_only": True,
+        "external_rt_only": True,
+        "external_rt_emails": "stale@icloud.com",
+        "target_emails": ["selected@example.com"],
+    })
+
+    assert r.status_code == 200
+    body = r.json()
+    assert "--access-token-only" in body["cmd"]
+    assert "--target-emails" in body["cmd"]
+    assert "selected@example.com" in body["cmd"]
+    assert "--paypal" not in body["cmd"]
+    assert "--gopay" not in body["cmd"]
+    assert "--pay-only" not in body["cmd"]
+    assert "--rt-only" not in body["cmd"]
+    assert "--register-only" not in body["cmd"]
+    assert "--external-rt-only" not in body["cmd"]
+
+
+def test_run_preview_access_token_only_requires_targets(client):
+    _login(client)
+    r = client.post("/api/run/preview", json={
+        "mode": "single",
+        "payment_method": "both",
+        "paypal": True,
+        "access_token_only": True,
+        "target_emails": [],
+    })
+
+    assert r.status_code == 400
+    assert "accessToken" in r.json()["detail"]
+
+
+def test_normalize_dual_backup_selected_rt_only_forces_email_only():
+    import webui.backend.runner as runner_mod
+
+    payload = runner_mod.normalize_start_payload({
+        "mode": "single",
+        "payment_method": "both",
+        "paypal": False,
+        "gopay": False,
+        "rt_only": True,
+        "target_emails": ["old@example.com"],
+        "register_mode": "browser",
+        "signup_method": "email",
+        "manual_phone_otp_text": "3522567485|http://sms.example/a",
+        "manual_login_email": "stale@example.com",
+        "manual_login_password": "stale-password",
+    })
+
+    assert payload["rt_email_only"] is True
+    assert payload["rt_only"] is True
+    assert payload["register_mode"] == "browser"
+    assert payload["signup_method"] == "email"
+    assert payload["manual_phone_otp_text"] == ""
+    assert payload["manual_login_email"] == ""
+    assert payload["manual_login_password"] == ""
+
+
+def test_normalize_access_token_only_overrides_stale_flags():
+    import webui.backend.runner as runner_mod
+
+    payload = runner_mod.normalize_start_payload({
+        "mode": "single",
+        "payment_method": "both",
+        "paypal": True,
+        "gopay": True,
+        "pay_only": True,
+        "rt_only": True,
+        "register_only": True,
+        "access_token_only": True,
+        "external_rt_only": True,
+        "external_rt_emails": "stale@icloud.com",
+        "target_emails": ["selected@example.com"],
+        "manual_phone_otp_text": "3522567485|http://sms.example/a",
+        "manual_login_email": "stale@example.com",
+        "manual_login_password": "stale-pass",
+    })
+
+    assert payload["access_token_only"] is True
+    assert payload["paypal"] is False
+    assert payload["gopay"] is False
+    assert payload["pay_only"] is False
+    assert payload["rt_only"] is False
+    assert payload["register_only"] is False
+    assert payload["external_rt_only"] is False
+    assert payload["external_rt_emails"] == []
+    assert payload["manual_phone_otp_text"] == ""
+    assert payload["manual_login_email"] == ""
+    assert payload["manual_login_password"] == ""
+
+
+def test_run_start_exports_paypal_checkout_pools_for_dual_backup_start(client, monkeypatch):
+    _login(client)
+    import webui.backend.runner as runner_mod
+    import webui.backend.routes.run as run_route
+
+    captured = {}
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 24680
+            self.stdout = None
+            self.returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+
+        def kill(self):
+            self.returncode = -9
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env") or {}
+        return FakeProc()
+
+    monkeypatch.setattr(runner_mod, "_drain", lambda proc: None)
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(run_route, "build_config_health", lambda _req: {"ok": True, "blocking": [], "checks": []})
+    runner_mod._proc = None
+
+    r = client.post("/api/run/start", json={
+        "mode": "single",
+        "payment_method": "both",
+        "paypal": True,
+        "paypal_link_only": True,
+        "paypal_open_link": True,
+        "paypal_checkout_sms_text": " +19432874284----https://sms.example/code ",
+        "paypal_checkout_card_pool_text": " NUMBER : 4418382436842835\nCVV/CVC : 447 ",
+        "paypal_checkout_card_use_limit": 3,
+    })
+
+    assert r.status_code == 200
+    assert captured["env"]["PAYPAL_CHECKOUT_SMS_TEXT"] == "+19432874284----https://sms.example/code"
+    assert captured["env"]["PAYPAL_CHECKOUT_CARD_POOL_TEXT"] == "NUMBER : 4418382436842835\nCVV/CVC : 447"
+    assert captured["env"]["PAYPAL_CHECKOUT_CARD_USE_LIMIT"] == "3"
+
+    runner_mod._proc = None
+
+
+def test_run_start_does_not_export_paypal_checkout_pools_outside_dual_backup(client, monkeypatch):
+    _login(client)
+    import webui.backend.runner as runner_mod
+    import webui.backend.routes.run as run_route
+
+    captured = {}
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 24682
+            self.stdout = None
+            self.returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+
+        def kill(self):
+            self.returncode = -9
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env") or {}
+        return FakeProc()
+
+    monkeypatch.setattr(runner_mod, "_drain", lambda proc: None)
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(run_route, "build_config_health", lambda _req: {"ok": True, "blocking": [], "checks": []})
+    runner_mod._proc = None
+
+    r = client.post("/api/run/start", json={
+        "mode": "single",
+        "payment_method": "paypal",
+        "paypal": True,
+        "paypal_link_only": True,
+        "paypal_open_link": True,
+        "paypal_checkout_sms_text": " +19432874284----https://sms.example/code ",
+        "paypal_checkout_card_pool_text": " NUMBER : 4418382436842835\nCVV/CVC : 447 ",
+        "paypal_checkout_card_use_limit": 3,
+    })
+
+    assert r.status_code == 200
+    assert "PAYPAL_CHECKOUT_SMS_TEXT" not in captured["env"]
+    assert "PAYPAL_CHECKOUT_CARD_POOL_TEXT" not in captured["env"]
+    assert "PAYPAL_CHECKOUT_CARD_USE_LIMIT" not in captured["env"]
+
+    runner_mod._proc = None
+
+
+def test_run_start_exports_paypal_checkout_pools_only_for_selected_dual_backup_pay_only(client, monkeypatch):
+    _login(client)
+    import webui.backend.runner as runner_mod
+    import webui.backend.routes.run as run_route
+
+    captured = {}
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 24681
+            self.stdout = None
+            self.returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+
+        def kill(self):
+            self.returncode = -9
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env") or {}
+        return FakeProc()
+
+    monkeypatch.setattr(runner_mod, "_drain", lambda proc: None)
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(run_route, "build_config_health", lambda _req: {"ok": True, "blocking": [], "checks": []})
+    runner_mod._proc = None
+
+    r = client.post("/api/run/start", json={
+        "mode": "single",
+        "payment_method": "both",
+        "paypal": True,
+        "paypal_link_only": True,
+        "paypal_open_link": True,
+        "pay_only": True,
+        "target_emails": ["selected@example.com"],
+        "paypal_checkout_sms_text": " +19432874284----https://sms.example/code ",
+        "paypal_checkout_card_pool_text": " NUMBER : 4418382436842835\nCVV/CVC : 447 ",
+        "paypal_checkout_card_use_limit": 4,
+    })
+
+    assert r.status_code == 200
+    assert captured["env"]["PAYPAL_CHECKOUT_SMS_TEXT"] == "+19432874284----https://sms.example/code"
+    assert captured["env"]["PAYPAL_CHECKOUT_CARD_POOL_TEXT"] == "NUMBER : 4418382436842835\nCVV/CVC : 447"
+    assert captured["env"]["PAYPAL_CHECKOUT_CARD_USE_LIMIT"] == "4"
+
+    runner_mod._proc = None
 
 
 def test_build_cmd_skips_xvfb_on_macos(monkeypatch):
@@ -81,6 +406,83 @@ def test_run_preview_batch(client):
     assert "--batch" in body["cmd_str"]
     assert "5" in body["cmd_str"]
     assert "--workers" in body["cmd_str"]
+
+
+def test_run_preview_external_rt_only_uses_dedicated_flags(client):
+    _login(client)
+    r = client.post("/api/run/preview", json={
+        "mode": "single",
+        "paypal": True,
+        "gopay": True,
+        "rt_only": True,
+        "target_emails": ["selected@example.com"],
+        "external_rt_only": True,
+        "external_rt_emails": "outside@icloud.com",
+        "external_rt_password": "zdl6630441..",
+    })
+
+    assert r.status_code == 200
+    body = r.json()
+    assert "--external-rt-only" in body["cmd_str"]
+    assert "--external-rt-emails" in body["cmd_str"]
+    assert "outside@icloud.com" in body["cmd_str"]
+    assert "--external-rt-password" in body["cmd_str"]
+    assert "--rt-only" not in body["cmd_str"]
+    assert "--target-emails" not in body["cmd_str"]
+    assert "--paypal" not in body["cmd_str"]
+    assert "--gopay" not in body["cmd_str"]
+
+
+def test_run_preview_external_rt_only_accepts_textarea_lines(client):
+    _login(client)
+    r = client.post("/api/run/preview", json={
+        "mode": "single",
+        "external_rt_only": True,
+        "external_rt_emails": "First@iCloud.com\n\nsecond@icloud.com\nfirst@icloud.com",
+        "external_rt_password": "zdl6630441..",
+    })
+
+    assert r.status_code == 200
+    body = r.json()
+    assert "--external-rt-only" in body["cmd_str"]
+    assert "first@icloud.com,second@icloud.com" in body["cmd_str"]
+    assert "--target-emails" not in body["cmd_str"]
+
+
+def test_run_preview_external_rt_only_rejects_comma_text(client):
+    _login(client)
+    r = client.post("/api/run/preview", json={
+        "mode": "single",
+        "external_rt_only": True,
+        "external_rt_emails": "first@icloud.com,second@icloud.com",
+    })
+
+    assert r.status_code == 400
+    assert "外部邮箱格式错误" in str(r.json()["detail"])
+
+
+def test_run_preview_external_rt_only_rejects_non_icloud_domain(client):
+    _login(client)
+    r = client.post("/api/run/preview", json={
+        "mode": "single",
+        "external_rt_only": True,
+        "external_rt_emails": "person@outlook.com",
+    })
+
+    assert r.status_code == 400
+    assert "只支持 iCloud 邮箱" in str(r.json()["detail"])
+
+
+def test_run_preview_external_rt_only_rejects_old_array_payload(client):
+    _login(client)
+    r = client.post("/api/run/preview", json={
+        "mode": "single",
+        "external_rt_only": True,
+        "external_rt_emails": ["outside@icloud.com"],
+    })
+
+    assert r.status_code == 409
+    assert "强制刷新页面" in str(r.json()["detail"])
 
 
 def test_run_preview_self_dealer(client):
@@ -273,6 +675,7 @@ def test_run_start_register_pay_ignores_stale_manual_login_env(client, monkeypat
 
     r = client.post("/api/run/start", json={
         "mode": "single",
+        "payment_method": "paypal",
         "pay_only": False,
         "paypal": True,
         "manual_login_email": "stale@example.com",
@@ -327,6 +730,7 @@ def test_run_start_phone_signup_sets_child_env(client, monkeypatch):
 
     r = client.post("/api/run/start", json={
         "mode": "single",
+        "payment_method": "paypal",
         "paypal": True,
         "register_mode": "browser",
         "signup_method": "phone",
@@ -358,6 +762,60 @@ def test_run_start_phone_signup_sets_child_env(client, monkeypatch):
     assert captured["env"]["HERO_SMS_CODE_POLL_ROUNDS"] == "4"
     assert captured["env"]["HERO_SMS_RESEND_ATTEMPTS"] == "4"
     assert captured["env"]["HERO_SMS_REPLACEMENT_LIMIT"] == "3"
+
+    runner_mod._proc = None
+
+
+def test_run_start_phone_protocol_signup_sets_protocol_env(client, monkeypatch):
+    _login(client)
+    import webui.backend.runner as runner_mod
+    import webui.backend.routes.run as run_route
+
+    captured = {}
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 23459
+            self.stdout = None
+            self.returncode = None
+        def poll(self):
+            return None
+        def terminate(self):
+            self.returncode = 0
+        def wait(self, timeout=None):
+            self.returncode = 0
+        def kill(self):
+            self.returncode = -9
+
+    def fake_popen(cmd, **kwargs):
+        captured["env"] = kwargs.get("env") or {}
+        return FakeProc()
+
+    monkeypatch.setattr(runner_mod, "_drain", lambda proc: None)
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        run_route,
+        "build_config_health",
+        lambda req: {"ok": True, "blocking": [], "checks": []},
+    )
+    runner_mod._proc = None
+
+    r = client.post("/api/run/start", json={
+        "mode": "single",
+        "payment_method": "paypal",
+        "paypal": True,
+        "register_mode": "protocol",
+        "signup_method": "phone",
+        "registration_password": "custom-pass",
+        "hero_sms_api_key": "hero-key",
+        "hero_sms_country_id": 16,
+        "hero_sms_country_label": "United Kingdom",
+    })
+
+    assert r.status_code == 200
+    assert captured["env"]["WEBUI_REG_MODE"] == "protocol"
+    assert captured["env"]["WEBUI_SIGNUP_METHOD"] == "phone"
+    assert captured["env"]["HERO_SMS_API_KEY"] == "hero-key"
 
     runner_mod._proc = None
 
@@ -403,6 +861,7 @@ def test_run_start_sets_icloud_email_otp_relay_for_phone_signup(client, tmp_path
 
     r = client.post("/api/run/start", json={
         "mode": "single",
+        "payment_method": "paypal",
         "paypal": True,
         "register_mode": "browser",
         "signup_method": "phone",
@@ -482,6 +941,617 @@ def test_free_register_ignores_stale_pay_only_and_sets_phone_env(client, monkeyp
     assert "WEBUI_MANUAL_LOGIN_EMAIL" not in captured["env"]
     assert "WEBUI_MANUAL_LOGIN_PASSWORD" not in captured["env"]
     assert "WEBUI_GOPAY_OTP_URL" not in captured["env"]
+
+    runner_mod._proc = None
+
+
+def test_free_register_protocol_email_passes_usms8_num_env(client, monkeypatch):
+    _login(client)
+    import webui.backend.runner as runner_mod
+    import webui.backend.routes.run as run_route
+
+    captured = {}
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 23460
+            self.stdout = None
+            self.returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+
+        def kill(self):
+            self.returncode = -9
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env") or {}
+        return FakeProc()
+
+    monkeypatch.setattr(runner_mod, "_drain", lambda proc: None)
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(run_route, "build_config_health", lambda _req: {"ok": True, "blocking": [], "checks": []})
+    runner_mod._proc = None
+
+    r = client.post("/api/run/start", json={
+        "mode": "free_register",
+        "register_mode": "protocol",
+        "signup_method": "email",
+        "usms8_num": 1,
+        "usms8_expiry": 4,
+        "usms8_prefix": "1548",
+    })
+
+    assert r.status_code == 200
+    assert "--free-register" in captured["cmd"]
+    assert captured["env"]["WEBUI_REG_MODE"] == "protocol"
+    assert captured["env"]["WEBUI_SIGNUP_METHOD"] == "email"
+    assert captured["env"]["USMS8_NUM"] == "1"
+    assert captured["env"]["USMS8_EXPIRY"] == "4"
+    assert captured["env"]["USMS8_PREFIX"] == "1548"
+
+    runner_mod._proc = None
+
+
+def test_run_start_syncs_manual_phone_otp_pool_without_touching_usms8(client, monkeypatch):
+    _login(client)
+    import webui.backend.runner as runner_mod
+    import webui.backend.routes.run as run_route
+    from webui.backend.db import get_db
+    from webui.backend import manual_phone_otp
+
+    captured = {}
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 23462
+            self.stdout = None
+            self.returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+
+        def kill(self):
+            self.returncode = -9
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env") or {}
+        return FakeProc()
+
+    get_db().set_runtime_json(manual_phone_otp.RUNTIME_KEY, {
+        "entries": [
+            {
+                "phone": "3522567485",
+                "sms_url": "http://sms.example/a",
+                "country_code": "1",
+                "country_label": "United States",
+                "success_count": 2,
+                "unusable": False,
+                "seen_codes": [],
+            }
+        ],
+        "active_index": 0,
+    })
+    monkeypatch.setattr(runner_mod, "_drain", lambda proc: None)
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(run_route, "build_config_health", lambda _req: {"ok": True, "blocking": [], "checks": []})
+    runner_mod._proc = None
+
+    r = client.post("/api/run/start", json={
+        "mode": "free_register",
+        "register_mode": "protocol",
+        "signup_method": "email",
+        "usms8_num": 2,
+        "usms8_expiry": 1,
+        "usms8_prefix": "1581",
+        "manual_phone_otp_text": "\n3522567485|http://sms.example/a\n3105988996|http://sms.example/b\n",
+    })
+
+    assert r.status_code == 200
+    state = get_db().get_runtime_json(manual_phone_otp.RUNTIME_KEY, {})
+    entries = state["entries"]
+    assert [entry["phone"] for entry in entries] == ["3522567485", "3105988996"]
+    assert entries[0]["success_count"] == 2
+    assert entries[1]["sms_url"] == "http://sms.example/b"
+    assert captured["env"]["MANUAL_PHONE_OTP_ENABLED"] == "1"
+    snapshot = Path(captured["env"]["MANUAL_PHONE_OTP_POOL_PATH"])
+    snapshot_state = json.loads(snapshot.read_text(encoding="utf-8"))
+    assert [entry["phone"] for entry in snapshot_state["entries"]] == ["3522567485", "3105988996"]
+    assert captured["env"]["USMS8_NUM"] == "2"
+    assert captured["env"]["USMS8_PREFIX"] == "1581"
+
+    runner_mod._proc = None
+
+
+def test_run_start_blank_manual_phone_text_preserves_db_manual_pool(client, monkeypatch):
+    _login(client)
+    import webui.backend.runner as runner_mod
+    import webui.backend.routes.run as run_route
+    from webui.backend.db import get_db
+    from webui.backend import manual_phone_otp
+
+    captured = {}
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 23463
+            self.stdout = None
+            self.returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+
+        def kill(self):
+            self.returncode = -9
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env") or {}
+        return FakeProc()
+
+    get_db().set_runtime_json(manual_phone_otp.RUNTIME_KEY, {
+        "entries": [
+            {
+                "phone": "3522567485",
+                "sms_url": "http://sms.example/persisted",
+                "country_code": "1",
+                "country_label": "United States",
+                "success_count": 1,
+                "unusable": False,
+                "seen_codes": ["123456"],
+            }
+        ],
+        "active_index": 0,
+    })
+    monkeypatch.setattr(runner_mod, "_drain", lambda proc: None)
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(run_route, "build_config_health", lambda _req: {"ok": True, "blocking": [], "checks": []})
+    runner_mod._proc = None
+
+    r = client.post("/api/run/start", json={
+        "mode": "single",
+        "payment_method": "paypal",
+        "register_mode": "protocol",
+        "signup_method": "email",
+        "manual_phone_otp_text": "",
+    })
+
+    assert r.status_code == 200
+    state = get_db().get_runtime_json(manual_phone_otp.RUNTIME_KEY, {})
+    assert state["entries"][0]["phone"] == "3522567485"
+    assert state["entries"][0]["success_count"] == 1
+    assert captured["env"]["MANUAL_PHONE_OTP_ENABLED"] == "1"
+    snapshot = Path(captured["env"]["MANUAL_PHONE_OTP_POOL_PATH"])
+    snapshot_state = json.loads(snapshot.read_text(encoding="utf-8"))
+    assert snapshot_state["entries"][0]["phone"] == "3522567485"
+
+    runner_mod._proc = None
+
+
+def test_run_start_marks_exhausted_manual_phone_pool_authoritative(client, monkeypatch):
+    _login(client)
+    import webui.backend.runner as runner_mod
+    import webui.backend.routes.run as run_route
+    from webui.backend.db import get_db
+    from webui.backend import manual_phone_otp
+
+    captured = {}
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 23464
+            self.stdout = None
+            self.returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+
+        def kill(self):
+            self.returncode = -9
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env") or {}
+        return FakeProc()
+
+    get_db().set_runtime_json(manual_phone_otp.RUNTIME_KEY, {
+        "entries": [
+            {
+                "phone": "3522567485",
+                "sms_url": "http://sms.example/exhausted",
+                "country_code": "1",
+                "country_label": "United States",
+                "success_count": 3,
+                "unusable": True,
+                "unusable_reason": "success_count_reached_3",
+                "seen_codes": [],
+            }
+        ],
+        "active_index": 0,
+    })
+    monkeypatch.setattr(runner_mod, "_drain", lambda proc: None)
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(run_route, "build_config_health", lambda _req: {"ok": True, "blocking": [], "checks": []})
+    runner_mod._proc = None
+
+    r = client.post("/api/run/start", json={
+        "mode": "free_register",
+        "register_mode": "protocol",
+        "signup_method": "email",
+        "manual_phone_otp_text": "",
+    })
+
+    assert r.status_code == 200
+    assert captured["env"]["MANUAL_PHONE_OTP_ENABLED"] == "1"
+    snapshot = Path(captured["env"]["MANUAL_PHONE_OTP_POOL_PATH"])
+    snapshot_state = json.loads(snapshot.read_text(encoding="utf-8"))
+    assert snapshot_state["entries"][0]["unusable"] is True
+
+    runner_mod._proc = None
+
+
+def test_email_register_browser_passes_usms8_num_env_for_rt_add_phone(client, monkeypatch):
+    _login(client)
+    import webui.backend.runner as runner_mod
+    import webui.backend.routes.run as run_route
+
+    captured = {}
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 23461
+            self.stdout = None
+            self.returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+
+        def kill(self):
+            self.returncode = -9
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env") or {}
+        return FakeProc()
+
+    monkeypatch.setattr(runner_mod, "_drain", lambda proc: None)
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(run_route, "build_config_health", lambda _req: {"ok": True, "blocking": [], "checks": []})
+    runner_mod._proc = None
+
+    r = client.post("/api/run/start", json={
+        "mode": "single",
+        "payment_method": "paypal",
+        "register_mode": "browser",
+        "signup_method": "email",
+        "usms8_num": 1,
+        "usms8_expiry": 3,
+        "usms8_prefix": "126",
+    })
+
+    assert r.status_code == 200
+    assert captured["env"]["WEBUI_REG_MODE"] == "browser"
+    assert captured["env"]["WEBUI_SIGNUP_METHOD"] == "email"
+    assert captured["env"]["USMS8_NUM"] == "1"
+    assert captured["env"]["USMS8_EXPIRY"] == "3"
+    assert captured["env"]["USMS8_PREFIX"] == "126"
+
+    runner_mod._proc = None
+
+
+def test_run_start_rt_only_selected_skips_payment_health_and_builds_target_cmd(client, tmp_path, monkeypatch):
+    """Selected RT backfill starts a no-payment rt-only pipeline for the chosen account."""
+    _login(client)
+    import webui.backend.runner as runner_mod
+    import webui.backend.settings as settings_mod
+    from webui.backend.db import get_db
+    from webui.backend import outlook_otp_config
+
+    pay_path = tmp_path / "CTF-pay" / "config.paypal.json"
+    reg_path = tmp_path / "CTF-reg" / "config.paypal-proxy.json"
+    pay_path.parent.mkdir(parents=True, exist_ok=True)
+    reg_path.parent.mkdir(parents=True, exist_ok=True)
+    pay_path.write_text(json.dumps({
+        "paypal": {"email": "", "password": ""},
+        "fresh_checkout": {
+            "auth": {
+                "auto_register": {"config_path": str(reg_path)},
+            },
+        },
+        "cpa": {"enabled": False},
+    }), encoding="utf-8")
+    reg_path.write_text(json.dumps({
+        "mail": {"catch_all_domain": "", "catch_all_domains": []},
+        "captcha": {"client_key": ""},
+    }), encoding="utf-8")
+    monkeypatch.setattr(settings_mod, "PAY_CONFIG_PATH", pay_path)
+    monkeypatch.setattr(settings_mod, "REG_CONFIG_PATH", reg_path)
+
+    db = get_db()
+    db.clear_runtime_data()
+    outlook_otp_config.save_state({
+        "source": "outlook",
+        "enabled": True,
+        "accounts": [
+            {
+                "email": "used@outlook.com",
+                "password": "pw",
+                "client_id": "client-id",
+                "refresh_token": "refresh-token",
+                "status": "used",
+            }
+        ],
+    })
+
+    captured = {}
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 34567
+            self.stdout = None
+            self.returncode = None
+        def poll(self):
+            return None
+        def terminate(self):
+            self.returncode = 0
+        def wait(self, timeout=None):
+            self.returncode = 0
+        def kill(self):
+            self.returncode = -9
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env") or {}
+        return FakeProc()
+
+    monkeypatch.setattr(runner_mod, "_drain", lambda proc: None)
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", fake_popen)
+    runner_mod._proc = None
+
+    r = client.post("/api/run/start", json={
+        "mode": "single",
+        "payment_method": "paypal",
+        "paypal": False,
+        "gopay": False,
+        "rt_only": True,
+        "target_emails": ["old@example.com"],
+        "register_mode": "protocol",
+        "signup_method": "email",
+        "usms8_num": 4,
+        "usms8_expiry": 2,
+        "usms8_prefix": "1581,1821",
+    })
+
+    assert r.status_code == 200
+    assert "--rt-only" in captured["cmd"]
+    assert "--target-emails" in captured["cmd"]
+    assert "old@example.com" in captured["cmd"]
+    assert "--paypal" not in captured["cmd"]
+    assert "--gopay" not in captured["cmd"]
+    assert captured["env"]["WEBUI_REG_MODE"] == "protocol"
+    assert captured["env"]["WEBUI_SIGNUP_METHOD"] == "email"
+    assert captured["env"]["RT_EMAIL_PROTOCOL_OAUTH_FIRST"] == "1"
+    assert captured["env"]["OAUTH_CODEX_RT_BEFORE_CALLBACK"] == "1"
+    assert captured["env"]["OAUTH_CODEX_RT_EXCHANGE"] == "1"
+    assert captured["env"]["SKIP_OAUTH_TOKEN_EXCHANGE"] == "1"
+    assert captured["env"]["OAUTH_ALLOW_GENERIC_TOKEN_EXCHANGE"] == "0"
+    assert captured["env"]["USMS8_NUM"] == "4"
+    assert captured["env"]["USMS8_EXPIRY"] == "2"
+    assert captured["env"]["USMS8_PREFIX"] == "1581,1821"
+
+    runner_mod._proc = None
+
+
+def test_run_start_rt_email_only_selected_disables_phone_providers(client, tmp_path, monkeypatch):
+    """No-phone selected RT uses email OTP only and does not expose phone pools to the child."""
+    _login(client)
+    import webui.backend.runner as runner_mod
+    import webui.backend.routes.run as run_route
+    import webui.backend.settings as settings_mod
+    from webui.backend.db import get_db
+    from webui.backend import manual_phone_otp
+
+    pay_path = tmp_path / "CTF-pay" / "config.paypal.json"
+    reg_path = tmp_path / "CTF-reg" / "config.paypal-proxy.json"
+    pay_path.parent.mkdir(parents=True, exist_ok=True)
+    reg_path.parent.mkdir(parents=True, exist_ok=True)
+    pay_path.write_text(json.dumps({
+        "paypal": {"email": "", "password": ""},
+        "fresh_checkout": {"auth": {"auto_register": {"config_path": str(reg_path)}}},
+        "cpa": {"enabled": False},
+    }), encoding="utf-8")
+    reg_path.write_text(json.dumps({"mail": {"provider": "icloud"}}), encoding="utf-8")
+    monkeypatch.setattr(settings_mod, "PAY_CONFIG_PATH", pay_path)
+    monkeypatch.setattr(settings_mod, "REG_CONFIG_PATH", reg_path)
+    monkeypatch.setattr(run_route, "build_config_health", lambda _req: {"ok": True, "blocking": [], "checks": []})
+
+    get_db().clear_runtime_data()
+    get_db().set_runtime_json(manual_phone_otp.RUNTIME_KEY, {
+        "entries": [
+            {
+                "phone": "3522567485",
+                "sms_url": "http://sms.example/a",
+                "country_code": "1",
+                "country_label": "United States",
+                "success_count": 0,
+                "unusable": False,
+                "seen_codes": [],
+            }
+        ],
+        "active_index": 0,
+    })
+    captured = {}
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 34568
+            self.stdout = None
+            self.returncode = None
+        def poll(self):
+            return None
+        def terminate(self):
+            self.returncode = 0
+        def wait(self, timeout=None):
+            self.returncode = 0
+        def kill(self):
+            self.returncode = -9
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env") or {}
+        return FakeProc()
+
+    monkeypatch.setattr(runner_mod, "_drain", lambda proc: None)
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", fake_popen)
+    runner_mod._proc = None
+
+    r = client.post("/api/run/start", json={
+        "mode": "single",
+        "paypal": False,
+        "gopay": False,
+        "rt_only": True,
+        "rt_email_only": True,
+        "target_emails": ["old@example.com"],
+        "register_mode": "protocol",
+        "signup_method": "email",
+        "manual_phone_otp_text": "3522567485|http://sms.example/a",
+        "usms8_num": 4,
+        "usms8_expiry": 2,
+        "usms8_prefix": "1581,1821",
+    })
+
+    assert r.status_code == 200
+    assert "--rt-only" in captured["cmd"]
+    assert "--rt-email-only" in captured["cmd"]
+    assert captured["env"]["RT_EMAIL_ONLY_NO_PHONE"] == "1"
+    assert captured["env"]["RT_PHONE_PROTOCOL_OAUTH_FIRST"] == "0"
+    assert captured["env"]["USMS8_RT_ADD_PHONE_ENABLED"] == "0"
+    assert captured["env"]["WEBUI_EXTERNAL_RT_SKIP_ADD_PHONE"] == "1"
+    assert "MANUAL_PHONE_OTP_ENABLED" not in captured["env"]
+    assert "MANUAL_PHONE_OTP_POOL_PATH" not in captured["env"]
+    assert "USMS8_NUM" not in captured["env"]
+    assert "USMS8_EXPIRY" not in captured["env"]
+    assert "USMS8_PREFIX" not in captured["env"]
+
+    runner_mod._proc = None
+
+
+def test_run_start_external_rt_only_builds_external_cmd_and_protocol_env(client, tmp_path, monkeypatch):
+    """External RT backfill uses its own flags and keeps selected RT behavior untouched."""
+    _login(client)
+    import webui.backend.runner as runner_mod
+    import webui.backend.settings as settings_mod
+    from webui.backend.db import get_db
+
+    pay_path = tmp_path / "CTF-pay" / "config.paypal.json"
+    reg_path = tmp_path / "CTF-reg" / "config.paypal-proxy.json"
+    pay_path.parent.mkdir(parents=True, exist_ok=True)
+    reg_path.parent.mkdir(parents=True, exist_ok=True)
+    pay_path.write_text(json.dumps({
+        "paypal": {"email": "", "password": ""},
+        "fresh_checkout": {
+            "auth": {
+                "auto_register": {"config_path": str(reg_path)},
+            },
+        },
+        "cpa": {"enabled": False},
+    }), encoding="utf-8")
+    reg_path.write_text(json.dumps({
+        "mail": {"catch_all_domain": "", "catch_all_domains": []},
+        "captcha": {"client_key": ""},
+    }), encoding="utf-8")
+    monkeypatch.setattr(settings_mod, "PAY_CONFIG_PATH", pay_path)
+    monkeypatch.setattr(settings_mod, "REG_CONFIG_PATH", reg_path)
+    get_db().clear_runtime_data()
+
+    captured = {}
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 45678
+            self.stdout = None
+            self.returncode = None
+        def poll(self):
+            return None
+        def terminate(self):
+            self.returncode = 0
+        def wait(self, timeout=None):
+            self.returncode = 0
+        def kill(self):
+            self.returncode = -9
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env") or {}
+        return FakeProc()
+
+    monkeypatch.setattr(runner_mod, "_drain", lambda proc: None)
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", fake_popen)
+    runner_mod._proc = None
+
+    r = client.post("/api/run/start", json={
+        "mode": "single",
+        "paypal": True,
+        "gopay": True,
+        "rt_only": True,
+        "target_emails": ["selected@example.com"],
+        "external_rt_only": True,
+        "external_rt_emails": "outside@icloud.com",
+        "external_rt_password": "zdl6630441..",
+        "register_mode": "protocol",
+        "signup_method": "email",
+        "usms8_num": 2,
+        "usms8_expiry": 1,
+        "usms8_prefix": "1581",
+    })
+
+    assert r.status_code == 200
+    assert "--external-rt-only" in captured["cmd"]
+    assert "--external-rt-emails" in captured["cmd"]
+    assert "outside@icloud.com" in captured["cmd"]
+    assert "--external-rt-password" in captured["cmd"]
+    assert "zdl6630441.." in captured["cmd"]
+    assert "--rt-only" not in captured["cmd"]
+    assert "--target-emails" not in captured["cmd"]
+    assert "--paypal" not in captured["cmd"]
+    assert "--gopay" not in captured["cmd"]
+    assert captured["env"]["WEBUI_REG_MODE"] == "protocol"
+    assert captured["env"]["WEBUI_SIGNUP_METHOD"] == "email"
+    assert captured["env"]["RT_EMAIL_PROTOCOL_OAUTH_FIRST"] == "1"
+    assert captured["env"]["OAUTH_CODEX_RT_BEFORE_CALLBACK"] == "1"
+    assert captured["env"]["OAUTH_CODEX_RT_EXCHANGE"] == "1"
 
     runner_mod._proc = None
 

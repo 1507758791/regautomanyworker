@@ -33,6 +33,10 @@ class StartRequest(BaseModel):
     phone_resend_attempts: int = 4
     phone_replacement_limit: int = 3
     phone_manual_number: str = ""
+    manual_phone_otp_text: str = ""
+    usms8_num: int = 2
+    usms8_expiry: int = 1
+    usms8_prefix: str = "1581"
 
 
 @router.post("/start")

@@ -40,11 +40,29 @@ def _email_otp_source() -> str:
     return (os.getenv("WEBUI_EMAIL_OTP_SOURCE") or "").strip().lower()
 
 
+def _is_outlook_permanent_token_error(error: str) -> bool:
+    """Detect Microsoft refresh-token failures that should skip to the next mailbox."""
+    text = (error or "").strip().lower()
+    return any(
+        marker in text
+        for marker in (
+            "invalid_grant",
+            "aadsts70000",
+            "refresh_token is not valid",
+            "refresh_token' or 'assertion' is not valid",
+            "invalid refresh token",
+            "refresh token has expired",
+            "refresh token has been revoked",
+        )
+    )
+
+
 def _x7_project_root() -> Path:
     configured = (os.getenv("X7_ICLOUD_PROJECT_ROOT") or os.getenv("X7_PROJECT_ROOT") or "").strip()
     candidates = []
     if configured:
         candidates.append(Path(configured).expanduser())
+    candidates.append(Path(__file__).resolve().parents[1] / "external" / "X7-iCloud" / "X7")
     candidates.append(Path.home() / "Downloads" / "soft" / "X7-iCloud" / "X7")
     candidates.append(Path.home() / ".trae-cn" / "mcps" / "s_X7-iCloud普号注册机-d04b204e" / "X7")
     for candidate in candidates:
@@ -267,19 +285,29 @@ def _release_icloud_alias_in_sqlite(email_addr: str, *, success: bool) -> bool:
         return False
 
 
-def _wait_for_webui_manual_otp(email_addr: str, timeout: int = 120, issued_after: Optional[float] = None) -> str:
+def _wait_for_webui_manual_otp(
+    email_addr: str,
+    timeout: int = 120,
+    issued_after: Optional[float] = None,
+    ignored_codes: Optional[set[str]] = None,
+) -> str:
     base_url = (os.getenv("WEBUI_EMAIL_OTP_URL") or "").strip()
     if not base_url:
         return ""
 
     key = (email_addr or "").strip().lower()
     since = issued_after or time.time()
+    ignored = {str(code).strip() for code in (ignored_codes or set()) if str(code).strip()}
     deadline = time.time() + timeout
     print(f"EMAIL_OTP_REQUEST email={key}", flush=True)
     logger.info(f"[webui-email-otp] waiting email OTP email={key} timeout={timeout}s")
 
     while time.time() < deadline:
         params = {"email": key, "since": f"{since:.3f}"}
+        if ignored:
+            # WebUI can already filter stale OTP values; pass failed codes through
+            # so a retry does not immediately return the same wrong code.
+            params["ignored"] = ",".join(sorted(ignored))
         sep = "&" if "?" in base_url else "?"
         url = base_url + sep + urllib.parse.urlencode(params)
         try:
@@ -417,9 +445,79 @@ class MailProvider:
         if self._outlook_provider is None:
             from outlook_otp_provider import OutlookOtpProvider
 
-            # Outlook token/Graph 取件要跟注册流量使用同一个显式代理。
-            self._outlook_provider = OutlookOtpProvider.checkout(http_proxy=self.proxy)
+            last_error = ""
+            while True:
+                try:
+                    # Outlook token/Graph 取件要跟注册流量使用同一个显式代理。
+                    provider = OutlookOtpProvider.checkout(http_proxy=self.proxy)
+                except Exception as e:
+                    if last_error:
+                        raise RuntimeError(f"没有可用的 Outlook 邮箱账号，上一错误: {last_error}") from e
+                    raise
+                try:
+                    warm = getattr(provider, "warm_access_token", None)
+                    if callable(warm):
+                        warm()
+                    self._outlook_provider = provider
+                    break
+                except Exception as e:
+                    last_error = str(e)
+                    try:
+                        provider.release(success=False, error=last_error)
+                    except Exception:
+                        pass
+                    if not _is_outlook_permanent_token_error(last_error):
+                        raise
+                    logger.warning(f"[mail] Outlook 账号不可用，跳过并尝试下一个: {provider.email} error={last_error}")
         return self._outlook_provider
+
+    def _outlook_account_for_email(self, email_addr: str) -> dict | None:
+        """Find the exact Outlook pool credential for an existing-login mailbox."""
+        target = (email_addr or "").strip().lower()
+        if not target:
+            return None
+        try:
+            from outlook_otp_provider import outlook_otp_config
+
+            state = outlook_otp_config.load_state()
+        except Exception as e:
+            logger.debug(f"[mail] Outlook 池读取失败，无法按目标邮箱绑定: {e}")
+            return None
+
+        accounts = state.get("accounts") if isinstance(state, dict) else []
+        for account in accounts or []:
+            if not isinstance(account, dict):
+                continue
+            if (account.get("email") or "").strip().lower() != target:
+                continue
+            if not account.get("client_id") or not account.get("refresh_token"):
+                raise RuntimeError(f"Outlook OTP 池中目标邮箱缺少 client_id/refresh_token: {target}")
+            return dict(account)
+        return None
+
+    def _outlook_provider_for_wait(self, email_addr: str):
+        """Choose the mailbox that actually owns the requested OTP address."""
+        target = (email_addr or "").strip().lower()
+        if self._outlook_provider is not None:
+            provider_email = (getattr(self._outlook_provider, "email", "") or "").strip().lower()
+            if not target or provider_email == target:
+                return self._outlook_provider
+
+        account = self._outlook_account_for_email(target)
+        if account:
+            from outlook_otp_provider import OutlookOtpProvider
+
+            logger.info(f"[mail] 绑定目标 Outlook 邮箱取 OTP: {target}")
+            return OutlookOtpProvider(account, http_proxy=self.proxy)
+
+        if self._outlook_provider is not None:
+            provider_email = (getattr(self._outlook_provider, "email", "") or "").strip().lower()
+            raise RuntimeError(f"Outlook OTP 邮箱不匹配: target={target} provider={provider_email}")
+
+        if target.endswith(("@outlook.com", "@hotmail.com", "@live.com", "@msn.com")):
+            raise RuntimeError(f"Outlook OTP 池里找不到目标邮箱: {target}")
+
+        return self._ensure_outlook_provider()
 
     @staticmethod
     def _random_name() -> str:
@@ -498,6 +596,7 @@ class MailProvider:
         email_addr: str,
         timeout: int = 120,
         issued_after: Optional[float] = None,
+        ignored_codes: Optional[set[str]] = None,
     ) -> str:
         """阻塞等 OTP。直接走 CF KV，不再有 IMAP fallback。
 
@@ -508,17 +607,20 @@ class MailProvider:
             email_addr,
             timeout=timeout,
             issued_after=issued_after,
+            ignored_codes=ignored_codes,
         )
         if manual:
             return manual
 
         if self._outlook_provider is not None or self._outlook_enabled():
-            provider = self._outlook_provider or self._ensure_outlook_provider()
-            logger.info(f"[mail] 走 Outlook Graph 取 OTP -> {email_addr} (timeout={timeout}s)")
+            provider = self._outlook_provider_for_wait(email_addr)
+            provider_email = (getattr(provider, "email", "") or "").strip().lower()
+            logger.info(f"[mail] 走 Outlook Graph 取 OTP -> {email_addr} via {provider_email} (timeout={timeout}s)")
             return provider.wait_for_otp(
                 email_addr,
                 timeout=timeout,
                 issued_after=issued_after,
+                ignored_codes=ignored_codes,
             )
 
         from cf_kv_otp_provider import CloudflareKVOtpProvider
@@ -528,5 +630,8 @@ class MailProvider:
         )
         provider = CloudflareKVOtpProvider.from_env_or_secrets()
         return provider.wait_for_otp(
-            email_addr, timeout=timeout, issued_after=issued_after
+            email_addr,
+            timeout=timeout,
+            issued_after=issued_after,
+            ignored_codes=ignored_codes,
         )

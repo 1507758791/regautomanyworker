@@ -203,6 +203,7 @@ class CloudflareKVOtpProvider:
         email_addr: str,
         timeout: int = 180,
         issued_after: Optional[float] = None,
+        ignored_codes: Optional[set[str]] = None,
     ) -> str:
         """Poll KV until an OTP keyed by `email_addr` shows up.
 
@@ -213,6 +214,7 @@ class CloudflareKVOtpProvider:
         key = email_addr.strip().lower()
         if issued_after is None:
             issued_after = time.time()
+        ignored = {str(code).strip() for code in (ignored_codes or set()) if str(code).strip()}
         # 放宽 grace 到 600s —— 等同 Worker 写 KV 的 TTL：
         # 注册场景下每次都是全新随机邮箱（catch-all 域），KV 里能命中的
         # 一定是当次注册触发的邮件；OpenAI 常常在 email 提交瞬间就发 OTP，
@@ -250,6 +252,12 @@ class CloudflareKVOtpProvider:
                         last_log_at = time.time()
                 else:
                     otp = str(payload["otp"]).strip()
+                    if otp in ignored:
+                        if time.time() - last_log_at > 10:
+                            logger.info(f"[CF-KV] key={key} 命中已失败 OTP，继续等待新码")
+                            last_log_at = time.time()
+                        time.sleep(self.poll_interval_s)
+                        continue
                     elapsed = time.time() - start
                     logger.info(
                         f"[CF-KV] 收到 OTP={otp} key={key} "

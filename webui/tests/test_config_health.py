@@ -200,6 +200,7 @@ def test_config_health_icloud_source_skips_cf_and_catch_all_requirements(client,
 
     r = client.post("/api/config/health", json={
         "mode": "single",
+        "payment_method": "paypal",
         "paypal": True,
         "register_mode": "browser",
         "signup_method": "phone",
@@ -231,6 +232,7 @@ def test_config_health_phone_signup_requires_herosms_key(client, tmp_path, monke
 
     r = client.post("/api/config/health", json={
         "mode": "single",
+        "payment_method": "paypal",
         "paypal": True,
         "register_mode": "browser",
         "signup_method": "phone",
@@ -257,6 +259,7 @@ def test_config_health_phone_signup_ok_with_hotmail_pool_and_herosms(client, tmp
 
     r = client.post("/api/config/health", json={
         "mode": "single",
+        "payment_method": "paypal",
         "paypal": True,
         "register_mode": "browser",
         "signup_method": "phone",
@@ -271,6 +274,34 @@ def test_config_health_phone_signup_ok_with_hotmail_pool_and_herosms(client, tmp
     assert phone["status"] == "ok"
     outlook = next(c for c in body["checks"] if c["name"] == "outlook_otp_accounts")
     assert outlook["status"] == "ok"
+
+
+def test_config_health_phone_protocol_signup_ok_with_herosms(client, tmp_path, monkeypatch):
+    _login(client)
+    _seed_configs_without_mail_domain(tmp_path, monkeypatch)
+
+    db = get_db()
+    db.clear_runtime_data()
+    outlook_otp_config.save_accounts_text(
+        "person@hotmail.com----pw----client-id----refresh-token",
+        enabled=True,
+    )
+
+    r = client.post("/api/config/health", json={
+        "mode": "single",
+        "payment_method": "paypal",
+        "paypal": True,
+        "register_mode": "protocol",
+        "signup_method": "phone",
+        "hero_sms_api_key": "hero-key",
+        "hero_sms_country_id": 16,
+    })
+
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    phone = next(c for c in body["checks"] if c["name"] == "phone_signup")
+    assert phone["status"] == "ok"
 
 
 def test_config_health_manual_login_skips_cloudflare_requirement(client, tmp_path, monkeypatch):
@@ -295,6 +326,149 @@ def test_config_health_manual_login_skips_cloudflare_requirement(client, tmp_pat
     cloudflare = next(c for c in body["checks"] if c["name"] == "cloudflare_kv_secrets")
     assert cloudflare["status"] == "ok"
     assert "WebUI relay" in cloudflare["message"]
+
+
+def test_config_health_selected_pay_only_dual_backup_skips_paypal_credentials(client, tmp_path, monkeypatch):
+    _login(client)
+    pay_path, _reg_path = _seed_configs(tmp_path, monkeypatch)
+    cfg = json.loads(pay_path.read_text(encoding="utf-8"))
+    cfg["paypal"] = {"email": "", "password": ""}
+    pay_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    db = get_db()
+    db.clear_runtime_data()
+    db.add_registered_account({
+        "email": "selected@example.com",
+        "password": "secret-pass",
+        "session_token": "",
+        "access_token": "",
+    })
+    outlook_otp_config.save_state({
+        "source": "outlook",
+        "enabled": True,
+        "accounts": [
+            {
+                "email": "otp@outlook.com",
+                "password": "pw",
+                "client_id": "client-id",
+                "refresh_token": "refresh-token",
+                "status": "available",
+            }
+        ],
+    })
+
+    r = client.post("/api/config/health", json={
+        "mode": "single",
+        "payment_method": "both",
+        "paypal": True,
+        "paypal_link_only": True,
+        "paypal_open_link": True,
+        "pay_only": True,
+        "target_emails": ["selected@example.com"],
+    })
+
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["payment_kind"] == "none"
+    assert body["requires_email_otp"] is True
+    names = {c["name"] for c in body["checks"]}
+    assert "paypal_config" not in names
+    payment = next(c for c in body["checks"] if c["name"] == "payment_config")
+    assert payment["status"] == "ok"
+    assert "checkout 长链接" in payment["message"]
+
+
+def test_config_health_rt_only_skips_payment_and_registration_checks(client, tmp_path, monkeypatch):
+    _login(client)
+    _seed_configs_without_mail_domain(tmp_path, monkeypatch)
+
+    db = get_db()
+    db.clear_runtime_data()
+    outlook_otp_config.save_state({
+        "source": "outlook",
+        "enabled": True,
+        "accounts": [
+            {
+                "email": "used@outlook.com",
+                "password": "pw",
+                "client_id": "client-id",
+                "refresh_token": "refresh-token",
+                "status": "used",
+            }
+        ],
+    })
+
+    r = client.post("/api/config/health", json={
+        "mode": "single",
+        "paypal": False,
+        "gopay": False,
+        "rt_only": True,
+        "target_emails": ["old@example.com"],
+        "register_mode": "protocol",
+        "signup_method": "email",
+    })
+
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["payment_kind"] == "none"
+    assert body["requires_registration"] is False
+    assert body["requires_email_otp"] is False
+    assert not body["blocking"]
+    names = {c["name"] for c in body["checks"]}
+    assert "card_config" not in names
+    assert "mail_domains" not in names
+    assert "outlook_otp_accounts" not in names
+    payment = next(c for c in body["checks"] if c["name"] == "payment_config")
+    assert payment["status"] == "ok"
+    otp = next(c for c in body["checks"] if c["name"] == "email_otp_gate")
+    assert otp["status"] == "ok"
+
+
+def test_config_health_access_token_only_skips_payment_but_requires_login_otp(client, tmp_path, monkeypatch):
+    _login(client)
+    _seed_configs_without_mail_domain(tmp_path, monkeypatch)
+
+    db = get_db()
+    db.clear_runtime_data()
+    db.add_registered_account({
+        "email": "selected@example.com",
+        "password": "secret-pass",
+    })
+    outlook_otp_config.save_state({
+        "source": "outlook",
+        "enabled": True,
+        "accounts": [
+            {
+                "email": "used@outlook.com",
+                "password": "pw",
+                "client_id": "client-id",
+                "refresh_token": "refresh-token",
+                "status": "used",
+            }
+        ],
+    })
+
+    r = client.post("/api/config/health", json={
+        "mode": "single",
+        "payment_method": "both",
+        "paypal": True,
+        "access_token_only": True,
+        "target_emails": ["selected@example.com"],
+    })
+
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["payment_kind"] == "none"
+    assert body["requires_registration"] is False
+    assert body["requires_email_otp"] is True
+    names = {c["name"] for c in body["checks"]}
+    assert "paypal_config" not in names
+    assert "mail_domains" not in names
+    account = next(c for c in body["checks"] if c["name"] == "access_token_inventory")
+    assert account["status"] == "ok"
 
 
 def test_config_health_register_pay_ignores_stale_manual_login_email(client, tmp_path, monkeypatch):

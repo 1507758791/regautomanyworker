@@ -1,4 +1,6 @@
 from fastapi import APIRouter
+from typing import Union
+
 from pydantic import BaseModel
 from ..auth import CurrentUser
 from ..config_health import build_config_health
@@ -14,7 +16,10 @@ class ExportRequest(BaseModel):
 
 class HealthRequest(BaseModel):
     mode: str = "single"
+    payment_method: str = "both"
     paypal: bool = True
+    paypal_link_only: bool = True
+    paypal_open_link: bool = True
     gopay: bool = False
     pay_only: bool = False
     register_only: bool = False
@@ -39,6 +44,14 @@ class HealthRequest(BaseModel):
     count: int = 0
     manual_login_email: str = ""
     manual_login_password: str = ""
+    # 运行页的选中账号操作也会复用配置健康检查，需要保留这些专用标记。
+    target_emails: list[str] = []
+    rt_only: bool = False
+    rt_email_only: bool = False
+    access_token_only: bool = False
+    external_rt_only: bool = False
+    external_rt_emails: Union[list[str], str] = []
+    external_rt_password: str = "zdl6630441.."
 
 
 @router.post("/export")

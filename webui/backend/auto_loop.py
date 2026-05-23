@@ -429,6 +429,10 @@ def start(
     phone_resend_attempts: int = 4,
     phone_replacement_limit: int = 3,
     phone_manual_number: str = "",
+    manual_phone_otp_text: str = "",
+    usms8_num: int = 2,
+    usms8_expiry: int = 1,
+    usms8_prefix: str = "1581",
     zone_rotate_on_reg_fails: int = 3,
     zone_rotate_after_ip_rotations: int = 2,
 ) -> dict:
@@ -471,6 +475,11 @@ def start(
         "phone_resend_attempts": phone_resend_attempts,
         "phone_replacement_limit": phone_replacement_limit,
         "phone_manual_number": phone_manual_number,
+        "manual_phone_otp_text": manual_phone_otp_text,
+        # Protocol email add-phone can buy a batch of usms8 numbers per order.
+        "usms8_num": usms8_num,
+        "usms8_expiry": usms8_expiry,
+        "usms8_prefix": usms8_prefix,
     }
 
     zone_list = _load_zone_list_from_cardw()

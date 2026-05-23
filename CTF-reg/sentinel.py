@@ -260,6 +260,7 @@ def get_sentinel_token(
                 session,
                 device_id=device_id,
                 flow=flow,
+                user_agent=user_agent,
                 log=lambda m: logger.info(m),
             )
             if qtoken:

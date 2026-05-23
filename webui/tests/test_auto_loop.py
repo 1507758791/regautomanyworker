@@ -128,6 +128,43 @@ def test_auto_loop_409_when_runner_running(client, monkeypatch):
     assert "pipeline" in r.json()["detail"].lower()
 
 
+def test_auto_loop_start_forwards_usms8_num_to_runner_mode_args(client, monkeypatch):
+    _login(client)
+    from webui.backend import auto_loop, runner
+
+    class FakeThread:
+        def __init__(self, *args, **kwargs):
+            self.kwargs = kwargs
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(runner, "status", lambda: {"running": False})
+    monkeypatch.setattr(auto_loop.threading, "Thread", FakeThread)
+    auto_loop._state["running"] = False
+    auto_loop._thread = None
+
+    try:
+        r = client.post("/api/auto-loop/start", json={
+            "target_success": 1,
+            "max_consec_fail": 1,
+            "register_mode": "protocol",
+            "signup_method": "email",
+            "usms8_num": 4,
+            "usms8_expiry": 2,
+            "usms8_prefix": "1581,1821",
+        })
+    finally:
+        auto_loop._state["running"] = False
+        auto_loop._thread = None
+
+    assert r.status_code == 200
+    body = r.json()
+    assert body["mode_args"]["usms8_num"] == 4
+    assert body["mode_args"]["usms8_expiry"] == 2
+    assert body["mode_args"]["usms8_prefix"] == "1581,1821"
+
+
 def test_auto_loop_stop_endpoint(client):
     _login(client)
     r = client.post("/api/auto-loop/stop")

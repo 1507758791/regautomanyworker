@@ -10,8 +10,17 @@ from ._common import CheckResult, PreflightResult, aggregate
 
 
 # Camoufox 不支持 socks5+auth；CTF-reg/browser_register.py 期望本地
-# 127.0.0.1:18899 上有一条无 auth 的 gost socks5 中继转发到上游。
-GOST_RELAY_PORT = 18899
+# 127.0.0.1:PORT 上有一条无 auth 的 gost socks5 中继转发到上游。
+def _env_int(name: str, default: int) -> int:
+    """Let isolated WebUI instances avoid sharing the same preflight relay."""
+    try:
+        parsed = int(float(str(os.getenv(name, "")).strip()))
+        return parsed if 0 < parsed <= 65535 else default
+    except Exception:
+        return default
+
+
+GOST_RELAY_PORT = _env_int("WEBUI_PREFLIGHT_GOST_RELAY_PORT", 18899)
 
 
 class ProxyInput(BaseModel):

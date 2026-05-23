@@ -184,3 +184,75 @@ def test_release_marks_permanent_account_failure_as_failed(tmp_path, monkeypatch
     state = outlook_otp_config.load_state()
     assert state["accounts"][0]["status"] == "failed"
     assert "account_deactivated" in state["accounts"][0]["last_error"]
+
+
+def test_release_marks_openai_deleted_or_deactivated_message_as_failed(tmp_path, monkeypatch):
+    monkeypatch.setenv("WEBUI_DATA_DIR", str(tmp_path))
+    get_db().delete_runtime_key(outlook_otp_config.RUNTIME_KEY)
+    outlook_otp_config.save_accounts_text(
+        "person@outlook.com----pass----client-id----refresh-token",
+        enabled=True,
+    )
+    outlook_otp_config.checkout_account()
+
+    outlook_otp_config.release_account(
+        "person@outlook.com",
+        success=False,
+        error=(
+            'OTP 验证失败: 403 - {"error":{"message":"You do not have an account '
+            'because it has been deleted or deactivated. If you believe this was '
+            'an error, please contact us through our help center at help.openai.com.",'
+            '"type":"invalid_request_error"}}'
+        ),
+    )
+
+    state = outlook_otp_config.load_state()
+    assert state["accounts"][0]["status"] == "failed"
+    assert "deleted or deactivated" in state["accounts"][0]["last_error"]
+
+
+def test_release_marks_invalid_refresh_token_as_failed(tmp_path, monkeypatch):
+    monkeypatch.setenv("WEBUI_DATA_DIR", str(tmp_path))
+    get_db().delete_runtime_key(outlook_otp_config.RUNTIME_KEY)
+    outlook_otp_config.save_accounts_text(
+        "person@outlook.com----pass----client-id----refresh-token",
+        enabled=True,
+    )
+    outlook_otp_config.checkout_account()
+
+    outlook_otp_config.release_account(
+        "person@outlook.com",
+        success=False,
+        error="Outlook OAuth 刷新 access_token 失败: invalid_grant AADSTS70000 refresh_token is not valid",
+    )
+
+    state = outlook_otp_config.load_state()
+    assert state["accounts"][0]["status"] == "failed"
+    assert "invalid_grant" in state["accounts"][0]["last_error"]
+
+
+def test_release_failure_does_not_resurrect_failed_account(tmp_path, monkeypatch):
+    monkeypatch.setenv("WEBUI_DATA_DIR", str(tmp_path))
+    get_db().delete_runtime_key(outlook_otp_config.RUNTIME_KEY)
+    outlook_otp_config.save_state({
+        "source": "outlook",
+        "enabled": True,
+        "accounts": [{
+            "email": "person@outlook.com",
+            "password": "pw",
+            "client_id": "client-id",
+            "refresh_token": "refresh-token",
+            "status": "failed",
+            "last_error": "invalid_grant",
+        }],
+    })
+
+    outlook_otp_config.release_account(
+        "person@outlook.com",
+        success=False,
+        error="注册失败 (exit=1): child traceback",
+    )
+
+    state = outlook_otp_config.load_state()
+    assert state["accounts"][0]["status"] == "failed"
+    assert "注册失败" in state["accounts"][0]["last_error"]

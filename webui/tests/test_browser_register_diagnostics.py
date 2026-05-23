@@ -49,6 +49,74 @@ def test_raise_if_blocking_challenge_reports_cloudflare(tmp_path):
     assert screenshot_path.exists()
 
 
+def test_camoufox_geoip_disabled_when_proxy_is_configured():
+    browser_register = _load_browser_register()
+
+    assert browser_register._camoufox_geoip_enabled(None) is True
+    assert browser_register._camoufox_geoip_enabled({"server": "socks5://127.0.0.1:18898"}) is False
+
+
+class TraceContext:
+    def __init__(self):
+        self.handlers = {}
+
+    def on(self, name, handler):
+        self.handlers[name] = handler
+
+
+class TraceRequest:
+    url = "https://auth.openai.com/api/accounts/phone/authorize/continue?state=secret-state"
+    method = "POST"
+    resource_type = "fetch"
+    headers = {
+        "content-type": "application/json",
+        "authorization": "Bearer very-secret-token",
+    }
+    post_data = (
+        '{"username":{"kind":"phone_number","phone_number":"+447423278610"},'
+        '"password":"Secret123!"}'
+    )
+
+
+class TraceResponse:
+    def __init__(self, request):
+        self.request = request
+        self.url = request.url
+        self.status = 200
+        self.headers = {"content-type": "application/json"}
+
+    def finished(self):
+        return None
+
+    def text(self):
+        return '{"message":"ok","access_token":"secret-access-token","phone":"+447423278610"}'
+
+
+def test_browser_network_trace_records_sanitized_openai_api(monkeypatch, tmp_path):
+    browser_register = _load_browser_register()
+    monkeypatch.setenv("BROWSER_REG_TRACE_DIR", str(tmp_path))
+    ctx = TraceContext()
+    trace = browser_register.BrowserNetworkTrace("test-phone").attach(ctx)
+    req = TraceRequest()
+
+    ctx.handlers["request"](req)
+    ctx.handlers["response"](TraceResponse(req))
+    trace.close()
+
+    latest_jsonl = tmp_path / "latest.jsonl"
+    latest_summary = tmp_path / "latest-summary.md"
+    assert latest_jsonl.exists()
+    assert latest_summary.exists()
+    text = latest_jsonl.read_text(encoding="utf-8")
+    summary = latest_summary.read_text(encoding="utf-8")
+    assert "authorize/continue" in summary
+    assert '"kind": "phone_number"' in summary
+    assert "447423278610" not in text
+    assert "very-secret-token" not in text
+    assert "Secret123!" not in text
+    assert "secret-state" not in text
+
+
 class AccountDeactivatedPage:
     url = "https://auth.openai.com/error"
 

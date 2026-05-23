@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
@@ -18,6 +19,27 @@ from .backend.routes import auto_loop as auto_loop_routes
 
 
 FRONTEND_DIST = Path(__file__).parent / "frontend" / "dist"
+FRONTEND_NO_CACHE_HEADERS = {
+    "Cache-Control": "no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
+
+class NoCacheStaticFiles(StaticFiles):
+    def file_response(self, full_path, stat_result, scope, status_code: int = 200):
+        # The WebUI is rebuilt in-place during local operation; never let a browser
+        # keep an older JS chunk that can leave controls disabled after fixes.
+        return FileResponse(
+            full_path,
+            status_code=status_code,
+            stat_result=stat_result,
+            headers=FRONTEND_NO_CACHE_HEADERS,
+        )
+
+
+def _frontend_response(path: Path, status_code: int = 200) -> FileResponse:
+    return FileResponse(path, status_code=status_code, headers=FRONTEND_NO_CACHE_HEADERS)
 
 
 def _include_api_routes(app: FastAPI, prefix: str = "") -> None:
@@ -51,20 +73,20 @@ def create_app() -> FastAPI:
         if assets_dir.exists():
             # Mount under both / and /webui/ so the same build serves direct
             # (127.0.0.1:8765/) and reverse-proxied (.../webui/) deployments.
-            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
-            app.mount("/webui/assets", StaticFiles(directory=assets_dir), name="assets_webui")
+            app.mount("/assets", NoCacheStaticFiles(directory=assets_dir), name="assets")
+            app.mount("/webui/assets", NoCacheStaticFiles(directory=assets_dir), name="assets_webui")
 
         def _serve(full_path: str):
             if full_path.startswith("api/"):
-                return FileResponse(FRONTEND_DIST / "index.html", status_code=404)
+                return _frontend_response(FRONTEND_DIST / "index.html", status_code=404)
             f = FRONTEND_DIST / full_path
             try:
                 f.resolve().relative_to(FRONTEND_DIST.resolve())
             except ValueError:
-                return FileResponse(FRONTEND_DIST / "index.html")
+                return _frontend_response(FRONTEND_DIST / "index.html")
             if f.is_file():
-                return FileResponse(f)
-            return FileResponse(FRONTEND_DIST / "index.html")
+                return _frontend_response(f)
+            return _frontend_response(FRONTEND_DIST / "index.html")
 
         @app.get("/webui/{full_path:path}")
         def spa_webui(full_path: str):
@@ -77,6 +99,19 @@ def create_app() -> FastAPI:
     return app
 
 
+def _server_host_port() -> tuple[str, int]:
+    """Read the bind address from env so multiple local WebUIs can coexist."""
+    host = (os.environ.get("WEBUI_HOST") or "127.0.0.1").strip() or "127.0.0.1"
+    try:
+        port = int((os.environ.get("WEBUI_PORT") or "8765").strip())
+        if port <= 0 or port > 65535:
+            raise ValueError
+    except Exception:
+        port = 8765
+    return host, port
+
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(create_app(), host="127.0.0.1", port=8765)
+    _host, _port = _server_host_port()
+    uvicorn.run(create_app(), host=_host, port=_port)

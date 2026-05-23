@@ -1,4 +1,5 @@
 import json
+import os
 import time
 from pathlib import Path
 from . import settings as s
@@ -24,7 +25,7 @@ def _backup(path: Path) -> Path | None:
 
 
 def _payment_method(answers: dict) -> str:
-    return (answers.get("payment") or {}).get("method", "both")
+    return str((answers.get("payment") or {}).get("method", "both") or "both").strip().lower()
 
 
 def _normalize_gopay_otp_mode(value: str) -> str:
@@ -43,6 +44,15 @@ def _int_value(value, default: int) -> int:
         return int(float(str(value).strip()))
     except Exception:
         return default
+
+
+def _instance_gost_port(proxy: dict) -> int:
+    """Use a per-instance gost port when the UI still submits the legacy default."""
+    instance_default = _int_value(os.getenv("WEBUI_GOST_LISTEN_PORT"), 18898)
+    submitted = _int_value((proxy or {}).get("gost_listen_port"), 18898)
+    if os.getenv("WEBUI_GOST_LISTEN_PORT") and submitted == 18898:
+        return instance_default
+    return submitted
 
 
 def _float_or_none(value):
@@ -66,6 +76,30 @@ def _project_pay(answers: dict) -> dict:
             "api_url": answers["captcha"].get("api_url", ""),
             "api_key": answers["captcha"].get("api_key") or answers["captcha"].get("client_key", ""),
         }
+        dd = answers["captcha"].get("datadome") if isinstance(answers["captcha"], dict) else None
+        if isinstance(dd, dict) and dd.get("enabled"):
+            block: dict = {"enabled": True}
+            for key in ("proxy", "user_agent", "app_id"):
+                value = dd.get(key)
+                if value not in (None, ""):
+                    block[key] = str(value).strip()
+            for key, lo, hi in (
+                ("max_retries", 0, 10),
+                ("poll_interval_ms", 500, 30000),
+                ("poll_timeout_s", 10, 600),
+            ):
+                if dd.get(key) in (None, ""):
+                    continue
+                try:
+                    block[key] = max(lo, min(int(dd[key]), hi))
+                except (TypeError, ValueError):
+                    continue
+            target_hosts = dd.get("target_hosts")
+            if isinstance(target_hosts, list) and target_hosts:
+                block["target_hosts"] = sorted({
+                    str(h).strip().lower() for h in target_hosts if str(h or "").strip()
+                })
+            out["captcha"]["datadome"] = block
     if "team_system" in answers:
         out["team_system"] = answers["team_system"]
     if "cpa" in answers:
@@ -107,6 +141,12 @@ def _project_pay(answers: dict) -> dict:
             if k in tp and tp[k] not in (None, ""):
                 plan[k] = tp[k]
         if plan:
+            if pm == "both":
+                # 双备份第一阶段生成的是美国 hosted/provider checkout 长链接。
+                plan["billing_country"] = "US"
+                plan["billing_currency"] = "USD"
+                plan["checkout_ui_mode"] = "hosted"
+                plan["output_url_mode"] = "provider"
             out["fresh_checkout"] = {"plan": plan}
     if "daemon" in answers:
         out["daemon"] = answers["daemon"]
@@ -118,7 +158,7 @@ def _project_pay(answers: dict) -> dict:
         proxy = answers["proxy"]
         mode = proxy.get("mode")
         if mode == "webshare" and proxy.get("api_key"):
-            gost_port = int(proxy.get("gost_listen_port", 18898))
+            gost_port = _instance_gost_port(proxy)
             out["webshare"] = {
                 "enabled": True,
                 "api_key": proxy["api_key"],
@@ -138,6 +178,32 @@ def _project_pay(answers: dict) -> dict:
         elif proxy.get("url"):
             out["proxy"] = proxy["url"]
     return out
+
+
+def _force_dual_backup_checkout_plan(pay: dict, answers: dict) -> None:
+    if _payment_method(answers) != "both":
+        return
+    plan = ((pay.get("fresh_checkout") or {}).get("plan") or {})
+    if not isinstance(plan, dict) or not plan:
+        return
+    # 双备份生成的是美国 hosted/provider checkout 长链接，避免 skeleton 或旧配置带入其它地区。
+    plan["billing_country"] = "US"
+    plan["billing_currency"] = "USD"
+    plan["checkout_ui_mode"] = "hosted"
+    plan["output_url_mode"] = "provider"
+
+
+def _preserve_paypal_browser_config(pay: dict) -> None:
+    """Keep local Camoufox/open-link settings when the wizard rewrites payment config."""
+    if isinstance(pay.get("paypal_browser"), dict):
+        return
+    try:
+        existing = json.loads(s.PAY_CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    paypal_browser = existing.get("paypal_browser") if isinstance(existing, dict) else {}
+    if isinstance(paypal_browser, dict) and paypal_browser:
+        pay["paypal_browser"] = paypal_browser
 
 
 def _project_reg(answers: dict) -> dict:
@@ -195,7 +261,7 @@ def _project_reg(answers: dict) -> dict:
         proxy = answers["proxy"]
         mode = proxy.get("mode")
         if mode == "webshare" and proxy.get("api_key"):
-            gost_port = int(proxy.get("gost_listen_port", 18898))
+            gost_port = _instance_gost_port(proxy)
             out["proxy"] = f"socks5://127.0.0.1:{gost_port}"
         elif mode == "none":
             out["proxy"] = ""
@@ -265,6 +331,8 @@ def write_configs(answers: dict) -> dict:
 
     pay = _deep_merge(pay_skeleton, _project_pay(answers))
     reg = _deep_merge(reg_skeleton, _project_reg(answers))
+    _force_dual_backup_checkout_plan(pay, answers)
+    _preserve_paypal_browser_config(pay)
 
     backups = []
     for p in (s.PAY_CONFIG_PATH, s.REG_CONFIG_PATH):

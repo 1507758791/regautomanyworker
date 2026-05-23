@@ -21,6 +21,9 @@ webui/whatsapp_relay/baileys-gopay/
 # 运行时产物（账号凭证 / 支付结果 / 日志 / 域池状态 / CF API token）
 output/
 
+# 外部导入工具/账号池（含第三方项目、邮箱凭据、SQLite、浏览器态）
+external/
+
 # 用户实际配置（保留 *.example.json，忽略实际填写过的）
 CTF-pay/config.paypal.json
 CTF-pay/config.paypal-*.json

@@ -1,7 +1,7 @@
-from fastapi import APIRouter, HTTPException, Response, Cookie
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
 from ..db import get_db
-from ..auth import CurrentUser
+from ..auth import CurrentUser, session_cookie_name
 
 router = APIRouter(prefix="/api", tags=["auth"])
 
@@ -17,8 +17,9 @@ def login(req: LoginRequest, response: Response):
     if not db.verify_user(req.username, req.password):
         raise HTTPException(status_code=401, detail="invalid credentials")
     sid = db.create_session(req.username)
+    cookie_name = session_cookie_name()
     response.set_cookie(
-        "session_id",
+        cookie_name,
         sid,
         httponly=True,
         samesite="lax",
@@ -29,10 +30,12 @@ def login(req: LoginRequest, response: Response):
 
 
 @router.post("/logout")
-def logout(response: Response, session_id: str | None = Cookie(default=None)):
+def logout(request: Request, response: Response):
+    cookie_name = session_cookie_name()
+    session_id = request.cookies.get(cookie_name)
     if session_id:
         get_db().delete_session(session_id)
-    response.delete_cookie("session_id", path="/")
+    response.delete_cookie(cookie_name, path="/")
     return {"ok": True}
 
 

@@ -129,8 +129,86 @@ def _missing_paths(obj: dict, paths: list[str]) -> list[str]:
     return [p for p in paths if _is_missing(_get(obj, p))]
 
 
+def _target_identities(req: dict) -> list[str]:
+    """Normalize selected inventory identities from either JSON array or comma text."""
+    raw = req.get("target_emails") or []
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    seen: set[str] = set()
+    targets: list[str] = []
+    for item in raw:
+        text = _text(item).lower()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        targets.append(text)
+    return targets
+
+
+def _is_rt_only(req: dict) -> bool:
+    """RT-only 只给选中老账号补 refresh_token，不新注册也不走支付。"""
+    return bool(req.get("rt_only")) or bool(req.get("external_rt_only"))
+
+
+def _is_access_token_only(req: dict) -> bool:
+    """Selected accessToken backfill only logs in existing accounts and writes auth back."""
+    mode = _text(req.get("mode")) or "single"
+    return bool(req.get("access_token_only")) and mode not in {"free_register", "free_backfill_rt"}
+
+
+def _is_paypal_link_only(req: dict) -> bool:
+    """双备份第一阶段只注册账号并生成 hosted checkout 长链接。"""
+    mode = _text(req.get("mode")) or "single"
+    payment_method = (_text(req.get("payment_method")) or "both").lower()
+    return bool(
+        req.get("paypal_link_only", True)
+        and bool(req.get("paypal", True))
+        and payment_method == "both"
+        and not bool(req.get("gopay"))
+        and not bool(req.get("pay_only"))
+        and not bool(req.get("register_only"))
+        and not _is_rt_only(req)
+        and not _is_access_token_only(req)
+        and mode not in {"free_register", "free_backfill_rt"}
+    )
+
+
+def _is_paypal_selected_pay_only_link(req: dict) -> bool:
+    """选中账号 pay-only 在双备份下复用账号登录，只生成并打开 hosted checkout。"""
+    mode = _text(req.get("mode")) or "single"
+    payment_method = (_text(req.get("payment_method")) or "both").lower()
+    targets = _target_identities(req)
+    return bool(
+        req.get("paypal_link_only", True)
+        and bool(req.get("paypal", True))
+        and payment_method == "both"
+        and bool(req.get("pay_only"))
+        and targets
+        and not bool(req.get("gopay"))
+        and not bool(req.get("register_only"))
+        and not _is_rt_only(req)
+        and not _is_access_token_only(req)
+        and mode not in {"free_register", "free_backfill_rt"}
+    )
+
+
+def _is_paypal_checkout_link_flow(req: dict) -> bool:
+    """All dual-backup flows that stop at/open a hosted checkout link."""
+    return _is_paypal_link_only(req) or _is_paypal_selected_pay_only_link(req)
+
+
+def _is_rt_backfill_mode(req: dict) -> bool:
+    """补 RT 模式处理已有账号，不用新邮箱池库存做启动前硬拦截。"""
+    mode = _text(req.get("mode")) or "single"
+    return _is_rt_only(req) or mode == "free_backfill_rt"
+
+
 def _requires_registration(req: dict) -> bool:
     mode = _text(req.get("mode")) or "single"
+    if _is_access_token_only(req):
+        return False
+    if _is_rt_backfill_mode(req):
+        return False
     if mode == "free_register":
         return True
     if mode == "free_backfill_rt":
@@ -140,9 +218,17 @@ def _requires_registration(req: dict) -> bool:
 
 def _requires_email_otp(req: dict) -> bool:
     mode = _text(req.get("mode")) or "single"
-    # free_backfill_rt does not create a new mailbox, but OAuth login still
-    # needs the OpenAI email OTP provider for existing accounts.
-    return _requires_registration(req) or mode == "free_backfill_rt" or bool(req.get("register_only"))
+    if _is_access_token_only(req):
+        return True
+    # 补 RT 用选中的已有账号推进，不能因为“新邮箱池”没有 available 账号就拒绝启动。
+    if _is_rt_backfill_mode(req):
+        return False
+    return (
+        _requires_registration(req)
+        or _is_paypal_selected_pay_only_link(req)
+        or mode == "free_backfill_rt"
+        or bool(req.get("register_only"))
+    )
 
 
 def _manual_login_requested(req: dict) -> bool:
@@ -151,7 +237,13 @@ def _manual_login_requested(req: dict) -> bool:
 
 def _payment_kind(req: dict) -> str:
     mode = _text(req.get("mode")) or "single"
+    if _is_access_token_only(req):
+        return "none"
+    if _is_rt_backfill_mode(req):
+        return "none"
     if mode in {"free_register", "free_backfill_rt"} or bool(req.get("register_only")):
+        return "none"
+    if _is_paypal_checkout_link_flow(req):
         return "none"
     if bool(req.get("gopay")):
         return "gopay"
@@ -228,6 +320,25 @@ def _check_config_files(checks: list[dict], req: dict) -> tuple[dict, dict, Path
 
 
 def _check_cloudflare_kv(checks: list[dict], req: dict) -> None:
+    if _is_access_token_only(req):
+        # Existing-account login may ask for OTP, but it must not consume the new-email pool.
+        _check(
+            checks,
+            "email_otp_gate",
+            "ok",
+            "选中补 accessToken 只登录已有账号，不检查新邮箱 available 库存",
+            blocking=False,
+        )
+        return
+    if _is_rt_backfill_mode(req):
+        _check(
+            checks,
+            "email_otp_gate",
+            "ok",
+            "补 RT 不检查新邮箱/Outlook available 库存，直接使用选中的已有账号推进",
+            blocking=False,
+        )
+        return
     if _manual_login_requested(req):
         _check(
             checks,
@@ -430,17 +541,6 @@ def _check_registration_config(checks: list[dict], req: dict, reg_cfg: dict) -> 
 
 def _check_phone_signup_config(checks: list[dict], req: dict, reg_cfg: dict) -> None:
     register_mode = _text(req.get("register_mode") or "browser").lower()
-    if register_mode == "protocol":
-        _check(
-            checks,
-            "phone_signup",
-            "fail",
-            "手机号注册只支持浏览器 Camoufox 路径",
-            missing=["register_mode=browser"],
-            action="在运行页把注册路径切换为 浏览器 (Camoufox)",
-        )
-        return
-
     phone = reg_cfg.get("phone_sms") if isinstance(reg_cfg.get("phone_sms"), dict) else {}
     provider = _text(req.get("phone_sms_provider") or phone.get("provider") or "herosms").lower()
     api_key = _text(req.get("hero_sms_api_key") or os.getenv("HERO_SMS_API_KEY") or phone.get("api_key"))
@@ -475,7 +575,7 @@ def _check_phone_signup_config(checks: list[dict], req: dict, reg_cfg: dict) -> 
         "phone_signup",
         "ok",
         "手机号注册 HeroSMS 配置已就绪",
-        details=f"provider=HeroSMS, country_id={country_id}",
+        details=f"provider=HeroSMS, country_id={country_id}, register_mode={register_mode or 'browser'}",
         blocking=False,
     )
 
@@ -483,7 +583,8 @@ def _check_phone_signup_config(checks: list[dict], req: dict, reg_cfg: dict) -> 
 def _check_payment_config(checks: list[dict], req: dict, pay_cfg: dict) -> None:
     kind = _payment_kind(req)
     if kind == "none":
-        _check(checks, "payment_config", "ok", "当前模式不走支付", blocking=False)
+        message = "双备份只生成/打开 checkout 长链接，不检查 PayPal 凭据" if _is_paypal_checkout_link_flow(req) else "当前模式不走支付"
+        _check(checks, "payment_config", "ok", message, blocking=False)
         return
 
     if kind == "gopay":
@@ -575,7 +676,7 @@ def _check_payment_config(checks: list[dict], req: dict, pay_cfg: dict) -> None:
 
 
 def _check_pay_only_inventory(checks: list[dict], req: dict, pay_cfg: dict) -> None:
-    if not bool(req.get("pay_only")):
+    if _is_access_token_only(req) or not bool(req.get("pay_only")):
         return
     if _manual_login_requested(req):
         _check(
@@ -585,6 +686,30 @@ def _check_pay_only_inventory(checks: list[dict], req: dict, pay_cfg: dict) -> N
             "pay-only 将使用手动指定的现有账号登录",
             blocking=False,
         )
+        return
+    if _is_paypal_selected_pay_only_link(req):
+        targets = _target_identities(req)
+        missing = [
+            email for email in targets
+            if not get_db().find_latest_registered_account_by_identifier(email)
+        ]
+        if missing:
+            _check(
+                checks,
+                "pay_only_inventory",
+                "fail",
+                "选中 pay-only 有账号不在库存中",
+                missing=missing[:5],
+                action="刷新账号库存后重新勾选，或确认该邮箱已注册入库",
+            )
+        else:
+            _check(
+                checks,
+                "pay_only_inventory",
+                "ok",
+                f"选中账号 {len(targets)} 个，将登录获取 accessToken 后生成 checkout 长链接",
+                blocking=False,
+            )
         return
     inv = build_accounts_inventory()
     eligible = int((inv.get("counts") or {}).get("pay_only_eligible", 0) or 0)
@@ -614,6 +739,75 @@ def _check_pay_only_inventory(checks: list[dict], req: dict, pay_cfg: dict) -> N
         missing=["registered_accounts 可复用账号", "fresh_checkout.auth.session_token/access_token/cookie_header"],
         action="先跑 register-only/注册流程生成账号，或在配置里填入可用 session/access token",
     )
+
+
+def _access_token_login_email(account: dict) -> str:
+    """Return the email identity this mode can use without entering phone/add-phone paths."""
+    for key in ("bound_email", "email", "account_identifier"):
+        value = _text(account.get(key)).lower()
+        if "@" in value and not value.endswith("@phone.local"):
+            return value
+    return ""
+
+
+def _check_access_token_inventory(checks: list[dict], req: dict) -> None:
+    if not _is_access_token_only(req):
+        return
+    targets = _target_identities(req)
+    if not targets:
+        _check(
+            checks,
+            "access_token_inventory",
+            "fail",
+            "选中补 accessToken 缺少目标账号",
+            missing=["target_emails"],
+            action="在账号库存勾选账号后再点击“选中补 accessToken”",
+        )
+        return
+
+    missing: list[str] = []
+    no_email_login: list[str] = []
+    no_password: list[str] = []
+    for target in targets:
+        account = get_db().find_latest_registered_account_by_identifier(target)
+        if not account:
+            missing.append(target)
+            continue
+        login_email = _access_token_login_email(account)
+        if not login_email:
+            no_email_login.append(target)
+            continue
+        if not _text(account.get("password")):
+            no_password.append(login_email)
+
+    if missing or no_email_login:
+        problems = missing[:5] + no_email_login[:5]
+        _check(
+            checks,
+            "access_token_inventory",
+            "fail",
+            "选中补 accessToken 有账号无法直接邮箱登录",
+            missing=problems[:8],
+            action="刷新账号库存后重新勾选，或确认选中账号已入库且有可登录邮箱",
+        )
+        return
+
+    _check(
+        checks,
+        "access_token_inventory",
+        "ok",
+        f"选中账号 {len(targets)} 个，将只登录获取 accessToken 并写回库存",
+        blocking=False,
+    )
+    if no_password:
+        _check(
+            checks,
+            "access_token_password",
+            "warn",
+            "部分账号库存没有密码，登录可能需要依赖已有会话或后续人工处理",
+            missing=no_password[:5],
+            blocking=False,
+        )
 
 
 def _check_cpa(checks: list[dict], req: dict, pay_cfg: dict) -> None:
@@ -702,7 +896,10 @@ def _check_free_backfill_inventory(checks: list[dict], req: dict) -> None:
 def build_config_health(req: dict | None = None) -> dict:
     req = dict(req or {})
     req.setdefault("mode", "single")
+    req.setdefault("payment_method", "both")
     req.setdefault("paypal", True)
+    req.setdefault("paypal_link_only", True)
+    req.setdefault("paypal_open_link", True)
     # The Run page may start after the user only changed Step04 in the wizard.
     # Sync that saved answer into runtime_meta so subprocess mail_provider reads it.
     outlook_otp_config.sync_from_wizard_state()
@@ -714,6 +911,7 @@ def build_config_health(req: dict | None = None) -> dict:
         _check_registration_config(checks, req, reg_cfg)
         _check_payment_config(checks, req, pay_cfg)
         _check_pay_only_inventory(checks, req, pay_cfg)
+        _check_access_token_inventory(checks, req)
         _check_cpa(checks, req, pay_cfg)
         _check_team_system(checks, req, pay_cfg)
         _check_free_backfill_inventory(checks, req)

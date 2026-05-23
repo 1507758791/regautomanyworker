@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import json
 from datetime import datetime, timedelta, timezone
 
 from webui.backend.db import get_db
@@ -173,6 +175,26 @@ def test_inventory_keeps_token_exchange_network_failures_retryable(client):
     assert body["counts"]["rt_cooldown"] == 0
 
 
+def test_inventory_exposes_bound_phone_for_email_account(client):
+    _login(client)
+    db = get_db()
+    db.clear_runtime_data()
+    db.add_registered_account({
+        "email": "bound-phone@example.com",
+        "session_token": "sess",
+        "access_token": "at",
+        "phone_number": "+15813448407",
+    })
+
+    r = client.get("/api/inventory/accounts")
+
+    assert r.status_code == 200
+    account = r.json()["accounts"][0]
+    assert account["email"] == "bound-phone@example.com"
+    assert account["account_identifier_type"] == "email"
+    assert account["phone_number"] == "+15813448407"
+
+
 def test_delete_requires_auth(client):
     r = client.post("/api/inventory/accounts/delete", json={"ids": [1]})
     assert r.status_code == 401
@@ -198,6 +220,25 @@ def test_delete_hard_deletes_accounts(client):
     assert r.json() == {"deleted": 2, "requested": 2}
     remaining = [r["email"] for r in db.iter_registered_accounts()]
     assert remaining == ["c@x.com"]
+
+
+def test_mark_plus_records_manual_payment_success(client):
+    _login(client)
+    db = get_db()
+    db.clear_runtime_data()
+    db.add_registered_account({"email": "free@x.com", "session_token": "s1"})
+    account_id = db.iter_registered_accounts()[0]["id"]
+
+    r = client.post("/api/inventory/accounts/mark-plus", json={"id": account_id})
+
+    assert r.status_code == 200
+    assert r.json()["plan_tag"] == "plus"
+    body = client.get("/api/inventory/accounts").json()
+    account = body["accounts"][0]
+    assert account["email"] == "free@x.com"
+    assert account["plan_tag"] == "plus"
+    assert account["pay_state"] == "consumed"
+    assert body["counts"]["pay_only_consumed"] == 1
 
 
 def test_check_requires_auth(client):
@@ -241,3 +282,247 @@ def test_check_persists_results(client, monkeypatch):
     assert by_email["invalid@x.com"]["last_check_status"] == "invalid"
     assert by_email["unknown@x.com"]["last_check_status"] == "unknown"
     assert by_email["valid@x.com"]["last_check_at"] > 0
+
+
+def _fake_jwt(payload: dict) -> str:
+    """Build a lightweight JWT-shaped token so export tests can exercise decoding."""
+    def encode(part: dict) -> str:
+        raw = json.dumps(part, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+    return f"{encode({'alg': 'none'})}.{encode(payload)}.sig"
+
+
+def test_export_cpa_exports_refresh_token_accounts_as_ndjson_txt(client):
+    _login(client)
+    db = get_db()
+    db.clear_runtime_data()
+    access_token = _fake_jwt({
+        "exp": 1893456000,
+        "https://api.openai.com/auth": {"chatgpt_account_id": "acct-cpa-123"},
+    })
+    db.add_registered_account({
+        "ts": "2026-05-03T04:00:00+00:00",
+        "email": "hasrt@example.com",
+        "password": "pw-1",
+        "access_token": access_token,
+        "id_token": "id-token-1",
+        "refresh_token": "rt-hasrt",
+    })
+    db.add_registered_account({
+        "ts": "2026-05-03T05:00:00+00:00",
+        "email": "nort@example.com",
+        "password": "pw-2",
+        "access_token": "at-no-rt",
+    })
+
+    r = client.post("/api/inventory/accounts/export-cpa", json={"ids": []})
+
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/plain")
+    assert "cpa-accounts-" in r.headers["content-disposition"]
+    lines = [line for line in r.text.splitlines() if line.strip()]
+    assert len(lines) == 2
+    by_email = {json.loads(line)["email"]: json.loads(line) for line in lines}
+    item = by_email["hasrt@example.com"]
+    assert item["email"] == "hasrt@example.com"
+    assert item["outlook_email"] == "hasrt@example.com"
+    assert item["oai_password"] == "pw-1"
+    assert item["refresh_token"] == "rt-hasrt"
+    assert item["access_token"] == access_token
+    assert item["account_id"] == "acct-cpa-123"
+    assert item["expired"] == "2030-01-01T00:00:00Z"
+    assert item["type"] == "codex"
+    assert item["status"] == "success"
+    assert by_email["nort@example.com"]["refresh_token"] == ""
+    assert by_email["nort@example.com"]["access_token"] == "at-no-rt"
+
+
+def test_export_cpa_exports_access_token_only_accounts_with_empty_refresh_token(client):
+    _login(client)
+    db = get_db()
+    db.clear_runtime_data()
+    access_token = _fake_jwt({
+        "exp": 1893456000,
+        "https://api.openai.com/auth": {"chatgpt_account_id": "acct-access-only"},
+    })
+    db.add_registered_account({
+        "email": "access-only@example.com",
+        "password": "pw-access",
+        "access_token": access_token,
+        "id_token": "id-access",
+    })
+
+    r = client.post("/api/inventory/accounts/export-cpa", json={"ids": []})
+
+    assert r.status_code == 200
+    item = json.loads(r.text.strip())
+    assert item["email"] == "access-only@example.com"
+    assert item["refresh_token"] == ""
+    assert item["access_token"] == access_token
+    assert item["account_id"] == "acct-access-only"
+
+
+def test_export_cpa_selected_inventory_row_uses_latest_refresh_token_for_same_email(client):
+    _login(client)
+    db = get_db()
+    db.clear_runtime_data()
+    db.add_registered_account({
+        "ts": "2026-05-03T04:00:00+00:00",
+        "email": "same@example.com",
+        "password": "old-pw",
+        "refresh_token": "rt-old",
+    })
+    db.add_registered_account({
+        "ts": "2026-05-03T05:00:00+00:00",
+        "email": "same@example.com",
+        "password": "new-pw",
+    })
+    latest_id = db.iter_registered_accounts()[-1]["id"]
+
+    r = client.post("/api/inventory/accounts/export-cpa", json={"ids": [latest_id]})
+
+    assert r.status_code == 200
+    item = json.loads(r.text.strip())
+    assert item["email"] == "same@example.com"
+    assert item["refresh_token"] == "rt-old"
+    assert item["oai_password"] == "old-pw"
+
+
+def test_export_sub2api_exports_common_token_aliases(client):
+    _login(client)
+    db = get_db()
+    db.clear_runtime_data()
+    access_token = _fake_jwt({
+        "https://api.openai.com/auth": {"chatgpt_account_id": "acct-sub2api-123"},
+    })
+    db.add_registered_account({
+        "email": "sub@example.com",
+        "password": "pw-sub",
+        "access_token": access_token,
+        "id_token": "id-sub",
+        "refresh_token": "rt-sub",
+    })
+
+    r = client.post("/api/inventory/accounts/export-sub2api", json={"ids": []})
+
+    assert r.status_code == 200
+    assert "sub2api-accounts-" in r.headers["content-disposition"]
+    item = json.loads(r.text.strip())
+    assert item["email"] == "sub@example.com"
+    assert item["password"] == "pw-sub"
+    assert item["refresh_token"] == "rt-sub"
+    assert item["refreshToken"] == "rt-sub"
+    assert item["access_token"] == access_token
+    assert item["accessToken"] == access_token
+    assert item["id_token"] == "id-sub"
+    assert item["idToken"] == "id-sub"
+    assert item["account_id"] == "acct-sub2api-123"
+    assert item["accountId"] == "acct-sub2api-123"
+
+
+def test_export_sub2api_exports_access_token_only_accounts_with_empty_refresh_token(client):
+    _login(client)
+    db = get_db()
+    db.clear_runtime_data()
+    access_token = _fake_jwt({
+        "https://api.openai.com/auth": {"chatgpt_account_id": "acct-sub-access-only"},
+    })
+    db.add_registered_account({
+        "email": "sub-access-only@example.com",
+        "access_token": access_token,
+        "id_token": "id-sub-access",
+    })
+
+    r = client.post("/api/inventory/accounts/export-sub2api", json={"ids": []})
+
+    assert r.status_code == 200
+    item = json.loads(r.text.strip())
+    assert item["email"] == "sub-access-only@example.com"
+    assert item["refresh_token"] == ""
+    assert item["refreshToken"] == ""
+    assert item["access_token"] == access_token
+    assert item["accessToken"] == access_token
+
+
+def test_export_credentials_refreshes_current_access_token_as_txt_json_lines(client, monkeypatch):
+    _login(client)
+    db = get_db()
+    db.clear_runtime_data()
+    import webui.backend.routes.inventory as inventory_route
+
+    fresh_access = _fake_jwt({
+        "exp": 1893456000,
+        "https://api.openai.com/auth": {"chatgpt_account_id": "acct-creds-123"},
+    })
+    fresh_id = _fake_jwt({"exp": 1893456001})
+    db.add_registered_account({
+        "email": "creds@example.com",
+        "access_token": "stale-access",
+        "refresh_token": "rt-old",
+    })
+
+    def fake_exchange(refresh_token):
+        assert refresh_token == "rt-old"
+        return {
+            "access_token": fresh_access,
+            "id_token": fresh_id,
+            "refresh_token": "rt-new",
+            "expires_in": 3600,
+        }
+
+    monkeypatch.setattr(inventory_route, "_exchange_refresh_token_for_export", fake_exchange, raising=False)
+
+    r = client.post("/api/inventory/accounts/export-credentials", json={"ids": []})
+
+    assert r.status_code == 200
+    disposition = r.headers["content-disposition"]
+    assert "credentials-accounts-" in disposition
+    assert ".txt" in disposition
+    assert r.headers["x-export-count"] == "1"
+    item = json.loads(r.text.strip())
+    assert item == {
+        "email": "creds@example.com",
+        "refresh_token": "rt-new",
+        "access_token": fresh_access,
+        "expires_at": "2030-01-01T00:00:00Z",
+        "chatgpt_account_id": "acct-creds-123",
+        "id_token": fresh_id,
+    }
+
+
+def test_export_credentials_uses_stored_access_token_when_refresh_token_missing(client, monkeypatch):
+    _login(client)
+    db = get_db()
+    db.clear_runtime_data()
+    import webui.backend.routes.inventory as inventory_route
+
+    access_token = _fake_jwt({
+        "exp": 1893456000,
+        "https://api.openai.com/auth": {"chatgpt_account_id": "acct-stored-access"},
+    })
+    id_token = _fake_jwt({"exp": 1893456001})
+    db.add_registered_account({
+        "email": "stored-access@example.com",
+        "access_token": access_token,
+        "id_token": id_token,
+    })
+
+    def fail_exchange(refresh_token):
+        raise AssertionError("access-token-only exports must not exchange refresh_token")
+
+    monkeypatch.setattr(inventory_route, "_exchange_refresh_token_for_export", fail_exchange, raising=False)
+
+    r = client.post("/api/inventory/accounts/export-credentials", json={"ids": []})
+
+    assert r.status_code == 200
+    assert r.headers["x-export-count"] == "1"
+    item = json.loads(r.text.strip())
+    assert item == {
+        "email": "stored-access@example.com",
+        "refresh_token": "",
+        "access_token": access_token,
+        "expires_at": "2030-01-01T00:00:00Z",
+        "chatgpt_account_id": "acct-stored-access",
+        "id_token": id_token,
+    }

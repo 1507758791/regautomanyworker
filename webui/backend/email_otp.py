@@ -185,6 +185,7 @@ def _x7_project_root() -> Path:
     candidates = []
     if configured:
         candidates.append(Path(configured).expanduser())
+    candidates.append(Path(__file__).resolve().parents[2] / "external" / "X7-iCloud" / "X7")
     candidates.append(Path.home() / "Downloads" / "soft" / "X7-iCloud" / "X7")
     candidates.append(Path.home() / ".trae-cn" / "mcps" / "s_X7-iCloud普号注册机-d04b204e" / "X7")
     for candidate in candidates:

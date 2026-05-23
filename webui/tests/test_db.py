@@ -86,3 +86,84 @@ def test_registered_account_preserves_phone_identity(db):
     assert row["phone_country_id"] == "16"
     assert row["phone_country_label"] == "United Kingdom"
     assert row["bound_email"] == "bound@hotmail.com"
+
+
+def test_update_registered_account_bound_phone_for_email_account(db):
+    db.add_registered_account({
+        "email": "bound-phone@example.com",
+        "session_token": "sess",
+    })
+    row = db.find_latest_registered_account("bound-phone@example.com")
+
+    assert db.update_registered_account_phone_number(row["id"], "+15813448407") is True
+
+    updated = db.find_latest_registered_account("bound-phone@example.com")
+    assert updated["signup_method"] == "email"
+    assert updated["account_identifier_type"] == "email"
+    assert updated["phone_number"] == "+15813448407"
+
+
+def test_update_latest_registered_account_auth_tokens_preserves_refresh_token(db):
+    db.add_registered_account({
+        "email": "auth@example.com",
+        "session_token": "old-session",
+        "access_token": "",
+        "device_id": "old-device",
+        "refresh_token": "rt-existing",
+    })
+    existing = db.find_latest_registered_account("auth@example.com")
+
+    row_id = db.update_latest_registered_account_auth_tokens("auth@example.com", {
+        "access_token": "new-access",
+        "session_token": "new-session",
+        "device_id": "new-device",
+        "cookie_header": "oai-did=new-device",
+    }, "email")
+
+    updated = db.get_registered_account(row_id)
+    assert row_id == existing["id"]
+    assert updated["access_token"] == "new-access"
+    assert updated["session_token"] == "new-session"
+    assert updated["device_id"] == "new-device"
+    assert updated["cookie_header"] == "oai-did=new-device"
+    assert updated["refresh_token"] == "rt-existing"
+    assert len(db.iter_registered_accounts()) == 1
+
+
+def test_upsert_external_registered_email_refresh_token_inserts_new_account(db):
+    row_id = db.upsert_external_registered_email_refresh_token(
+        "External@iCloud.com",
+        "zdl6630441..",
+        "rt-external",
+    )
+
+    row = db.get_registered_account(row_id)
+    assert row["email"] == "external@icloud.com"
+    assert row["signup_method"] == "email"
+    assert row["account_identifier_type"] == "email"
+    assert row["account_identifier"] == "external@icloud.com"
+    assert row["password"] == "zdl6630441.."
+    assert row["refresh_token"] == "rt-external"
+
+
+def test_upsert_external_registered_email_refresh_token_updates_latest_account(db):
+    db.add_registered_account({
+        "email": "external@icloud.com",
+        "password": "old",
+        "session_token": "sess",
+    })
+    existing = db.find_latest_registered_account("external@icloud.com")
+
+    row_id = db.upsert_external_registered_email_refresh_token(
+        "external@icloud.com",
+        "zdl6630441..",
+        "rt-new",
+    )
+
+    rows = db.iter_registered_accounts()
+    updated = db.get_registered_account(row_id)
+    assert row_id == existing["id"]
+    assert len(rows) == 1
+    assert updated["session_token"] == "sess"
+    assert updated["password"] == "zdl6630441.."
+    assert updated["refresh_token"] == "rt-new"

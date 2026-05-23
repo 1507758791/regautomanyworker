@@ -178,6 +178,7 @@ def test_export_writes_hosted_checkout_link_mode(client, tmp_path, monkeypatch):
     _seed(tmp_path, monkeypatch)
 
     answers = {
+        "payment": {"method": "paypal"},
         "team_plan": {
             "plan_name": "chatgptteamplan",
             "billing_country": "JP",
@@ -197,6 +198,31 @@ def test_export_writes_hosted_checkout_link_mode(client, tmp_path, monkeypatch):
     assert plan["checkout_ui_mode"] == "hosted"
     assert plan["output_url_mode"] == "provider"
     assert plan["is_coupon_from_query_param"] is True
+
+
+def test_export_dual_backup_forces_us_hosted_checkout(client, tmp_path, monkeypatch):
+    _login(client)
+    _seed(tmp_path, monkeypatch)
+
+    answers = {
+        "payment": {"method": "both"},
+        "team_plan": {
+            "plan_name": "chatgptplusplan",
+            "billing_country": "ID",
+            "billing_currency": "IDR",
+            "checkout_ui_mode": "custom",
+            "output_url_mode": "canonical",
+        },
+    }
+    r = client.post("/api/config/export", json={"answers": answers})
+    assert r.status_code == 200
+
+    pay = json.loads((tmp_path / "CTF-pay" / "config.paypal.json").read_text())
+    plan = pay["fresh_checkout"]["plan"]
+    assert plan["billing_country"] == "US"
+    assert plan["billing_currency"] == "USD"
+    assert plan["checkout_ui_mode"] == "hosted"
+    assert plan["output_url_mode"] == "provider"
 
 
 def test_export_preserves_cpa_config(client, tmp_path, monkeypatch):
@@ -261,3 +287,53 @@ def test_exported_reg_config_accepts_checkout_link_fields(client, tmp_path, monk
 def test_export_requires_auth(client):
     r = client.post("/api/config/export", json={"answers": {}})
     assert r.status_code == 401
+
+
+def test_export_persists_captcha_datadome_block(client, tmp_path, monkeypatch):
+    _login(client)
+    _seed(tmp_path, monkeypatch)
+
+    answers = {
+        "captcha": {
+            "api_url": "https://api.capsolver.com",
+            "api_key": "CAP-XYZ",
+            "datadome": {
+                "enabled": True,
+                "proxy": "p.example.com:80:u:p",
+                "user_agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+                ),
+                "max_retries": 4,
+                "poll_timeout_s": 90,
+            },
+        },
+    }
+    r = client.post("/api/config/export", json={"answers": answers})
+    assert r.status_code == 200
+
+    pay = json.loads((tmp_path / "CTF-pay" / "config.paypal.json").read_text())
+    dd = pay["captcha"]["datadome"]
+    assert dd["enabled"] is True
+    assert dd["proxy"] == "p.example.com:80:u:p"
+    assert "Chrome/142.0.0.0" in dd["user_agent"]
+    assert dd["max_retries"] == 4
+    assert dd["poll_timeout_s"] == 90
+
+
+def test_export_skips_datadome_when_disabled(client, tmp_path, monkeypatch):
+    _login(client)
+    _seed(tmp_path, monkeypatch)
+
+    answers = {
+        "captcha": {
+            "api_url": "https://api.capsolver.com",
+            "api_key": "CAP-XYZ",
+            "datadome": {"enabled": False, "proxy": "p.example.com:80:u:p"},
+        },
+    }
+    r = client.post("/api/config/export", json={"answers": answers})
+    assert r.status_code == 200
+
+    pay = json.loads((tmp_path / "CTF-pay" / "config.paypal.json").read_text())
+    assert "datadome" not in pay["captcha"]
