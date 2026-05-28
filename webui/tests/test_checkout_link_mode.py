@@ -519,6 +519,119 @@ def test_prepare_paypal_browser_open_proxy_forces_us(monkeypatch):
     assert captured["kwargs"]["start_gost"] is True
 
 
+def test_prepare_paypal_browser_open_proxy_force_switches_to_pool_us_without_refresh(monkeypatch):
+    card_cfg = {"webshare": {"enabled": True, "api_key": "key", "lock_country": "JP"}}
+    calls = []
+
+    class FakeClient:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def get_current_proxy(self):
+            return {
+                "proxy_address": "203.0.113.30",
+                "port": 6114,
+                "country_code": "US",
+                "valid": True,
+            }
+
+        def iter_proxies(self, *_args, **_kwargs):
+            calls.append(("scan_pool", None, None))
+            return iter([
+                {
+                    "proxy_address": "203.0.113.30",
+                    "port": 6114,
+                    "country_code": "US",
+                    "valid": True,
+                },
+                {
+                    "proxy_address": "203.0.113.44",
+                    "port": 6114,
+                    "country_code": "US",
+                    "valid": True,
+                },
+            ])
+
+    def fake_rotate(cfg, **kwargs):
+        raise AssertionError("forced retry must not spend Webshare refresh quota")
+
+    def fake_restart(candidate, cfg, listen_port, probe_timeout, **kwargs):
+        calls.append(("restart_gost", candidate["proxy_address"], cfg["webshare"]["lock_country"]))
+        return True
+
+    monkeypatch.setattr(pipeline, "WebshareClient", FakeClient)
+    monkeypatch.setattr(pipeline, "_rotate_webshare_ip", fake_rotate)
+    monkeypatch.setattr(pipeline, "_restart_gost_from_webshare_proxy", fake_restart)
+    monkeypatch.setattr(pipeline, "_ensure_gost_alive", lambda *_args, **_kwargs: True)
+
+    result = pipeline._prepare_paypal_browser_open_proxy(card_cfg, force_refresh=True)
+
+    assert result["proxy_address"] == "203.0.113.44"
+    assert calls == [
+        ("scan_pool", None, None),
+        ("restart_gost", "203.0.113.44", "US"),
+    ]
+    assert card_cfg["webshare"]["lock_country"] == "US"
+
+
+def test_prepare_paypal_browser_open_proxy_force_skips_previous_browser_proxy(monkeypatch):
+    card_cfg = {"webshare": {"enabled": True, "api_key": "key", "lock_country": "JP"}}
+    calls = []
+
+    class FakeClient:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def get_current_proxy(self):
+            return {
+                "proxy_address": "203.0.113.20",
+                "port": 6114,
+                "country_code": "US",
+                "valid": True,
+            }
+
+        def iter_proxies(self, *_args, **_kwargs):
+            calls.append(("scan_pool",))
+            return iter([
+                {
+                    "proxy_address": "203.0.113.30",
+                    "port": 6114,
+                    "country_code": "US",
+                    "valid": True,
+                },
+                {
+                    "proxy_address": "203.0.113.44",
+                    "port": 6114,
+                    "country_code": "US",
+                    "valid": True,
+                },
+            ])
+
+    def fake_rotate(*_args, **_kwargs):
+        raise AssertionError("forced retry must not spend Webshare refresh quota")
+
+    def fake_restart(candidate, cfg, listen_port, probe_timeout, **kwargs):
+        calls.append(("restart_gost", candidate["proxy_address"]))
+        return True
+
+    monkeypatch.setattr(pipeline, "WebshareClient", FakeClient)
+    monkeypatch.setattr(pipeline, "_rotate_webshare_ip", fake_rotate)
+    monkeypatch.setattr(pipeline, "_restart_gost_from_webshare_proxy", fake_restart)
+    monkeypatch.setattr(pipeline, "_ensure_gost_alive", lambda *_args, **_kwargs: True)
+
+    result = pipeline._prepare_paypal_browser_open_proxy(
+        card_cfg,
+        force_refresh=True,
+        exclude_proxies=[{"proxy_address": "203.0.113.30", "port": 6114}],
+    )
+
+    assert result["proxy_address"] == "203.0.113.44"
+    assert calls == [
+        ("scan_pool",),
+        ("restart_gost", "203.0.113.44"),
+    ]
+
+
 def test_gost_upstream_scheme_normalizes_socks5h_for_gost_command():
     assert pipeline._gost_upstream_scheme_for_command("socks5h") == "socks5"
     assert pipeline._gost_upstream_scheme_for_command("socks5") == "socks5"
@@ -639,6 +752,160 @@ def test_pipeline_fresh_only_opens_checkout_after_switching_to_us(tmp_path, monk
     assert calls[3][3] == "https://pay.openai.com/c/pay/cs_live_long"
     assert result["payment"]["status"] == "fresh_checkout_opened"
     assert result["payment"]["checkout_browser_status"] == "checkout_opened"
+
+
+def test_pipeline_fresh_only_rotates_us_and_reopens_after_firefox_restart(tmp_path, monkeypatch):
+    pay_cfg = tmp_path / "pay.json"
+    reg_cfg = tmp_path / "reg.json"
+    pay_cfg.write_text(json.dumps({
+        "proxy": "socks5://127.0.0.1:18898",
+        "webshare": {"enabled": True, "api_key": "key", "gost_listen_port": 18898},
+        "paypal_browser": {
+            "open_browser": "firefox",
+            "firefox_paypal_generic_error_restart_attempts": 1,
+        },
+        "fresh_checkout": {"auth": {"auto_register": {"config_path": str(reg_cfg)}}},
+    }), encoding="utf-8")
+    reg_cfg.write_text(json.dumps({"proxy": "socks5://127.0.0.1:18898"}), encoding="utf-8")
+    calls = []
+
+    class EmptyPool:
+        domains = []
+        provisioner = None
+
+    class EmptyProxyPool:
+        proxies = []
+
+    def fake_register(config_path, **kwargs):
+        calls.append(("register", config_path, json.loads(Path(config_path).read_text()), kwargs))
+        return {
+            "email": "person@example.com",
+            "session_token": "sess",
+            "access_token": "access",
+            "device_id": "device",
+            "signup_method": "email",
+        }
+
+    def fake_pay(config_path, **kwargs):
+        calls.append(("pay", config_path, json.loads(Path(config_path).read_text()), kwargs))
+        return {"status": "fresh_checkout_generated", "raw": {"url": "https://pay.openai.com/c/pay/cs_live_long"}}
+
+    def fake_prepare_us(card_cfg, team_client=None, **kwargs):
+        calls.append(("prepare_us", kwargs))
+        return {
+            "country_code": "US",
+            "proxy_address": "203.0.113.30" if not kwargs.get("force_refresh") else "203.0.113.44",
+            "port": 6114,
+            "username": "user",
+            "password": "pass",
+        }
+
+    def fake_open(config_path, checkout_url, **kwargs):
+        config = json.loads(Path(config_path).read_text())
+        calls.append(("open", config, checkout_url, kwargs))
+        if len([item for item in calls if item[0] == "open"]) == 1:
+            return {
+                "status": "checkout_restart_requested",
+                "raw": {
+                    "state": "checkout_restart_requested",
+                    "reason": "paypal_generic_error",
+                    "url": "https://www.paypal.com/pay?token=BA-test",
+                },
+            }
+        return {"status": "checkout_completed", "raw": {"url": "https://chatgpt.com/"}}
+
+    def fake_prepare_link_only(card_cfg, **_kwargs):
+        card_cfg["proxy"] = ""
+        if isinstance(card_cfg.get("webshare"), dict):
+            card_cfg["webshare"]["enabled"] = False
+        return {}
+
+    monkeypatch.setattr(pipeline, "register", fake_register)
+    monkeypatch.setattr(pipeline, "pay", fake_pay)
+    monkeypatch.setattr(pipeline, "_prepare_paypal_browser_open_proxy", fake_prepare_us)
+    monkeypatch.setattr(pipeline, "_prepare_paypal_link_only_proxy", fake_prepare_link_only)
+    monkeypatch.setattr(pipeline, "open_paypal_checkout_browser", fake_open)
+    monkeypatch.setattr(pipeline, "_append_result", lambda _record: None)
+
+    result = pipeline.pipeline(
+        str(pay_cfg),
+        cardw_config_path=str(reg_cfg),
+        use_paypal=True,
+        fresh_only=True,
+        open_checkout_browser=True,
+        pool=EmptyPool(),
+        team_client=None,
+        card_cfg=json.loads(pay_cfg.read_text()),
+        proxy_pool=EmptyProxyPool(),
+    )
+
+    assert [item[0] for item in calls] == ["register", "pay", "prepare_us", "open", "prepare_us", "open"]
+    assert calls[2][1] == {}
+    assert calls[4][1]["force_refresh"] is True
+    assert calls[4][1]["exclude_proxies"][0]["proxy_address"] == "203.0.113.30"
+    assert calls[3][1]["paypal_browser"]["firefox_restart_returns_to_parent"] is True
+    assert calls[5][1]["paypal_browser"]["firefox_restart_returns_to_parent"] is True
+    assert result["payment"]["status"] == "succeeded"
+    assert result["payment"]["checkout_browser_status"] == "checkout_completed"
+
+
+def test_checkout_browser_retry_excludes_previously_used_us_proxy(monkeypatch, tmp_path):
+    pay_cfg = tmp_path / "pay.json"
+    pay_cfg.write_text(json.dumps({
+        "webshare": {"enabled": True, "api_key": "key"},
+        "paypal_browser": {"firefox_paypal_generic_error_restart_attempts": 1},
+    }), encoding="utf-8")
+    prepare_calls = []
+    open_calls = []
+
+    def fake_prepare(card_cfg, team_client=None, force_refresh=False, exclude_proxies=None):
+        prepare_calls.append({
+            "force_refresh": force_refresh,
+            "exclude_proxies": exclude_proxies,
+        })
+        if force_refresh:
+            return {
+                "proxy_address": "203.0.113.44",
+                "port": 6114,
+                "country_code": "US",
+                "valid": True,
+            }
+        return {
+            "proxy_address": "203.0.113.30",
+            "port": 6114,
+            "country_code": "US",
+            "valid": True,
+        }
+
+    def fake_open(config_path, checkout_url, **kwargs):
+        open_calls.append((config_path, checkout_url, kwargs))
+        if len(open_calls) == 1:
+            return {
+                "status": "checkout_restart_requested",
+                "raw": {
+                    "state": "checkout_restart_requested",
+                    "reason": "paypal_generic_error",
+                    "url": "https://www.paypal.com/pay?token=BA-test",
+                },
+            }
+        return {"status": "checkout_completed", "raw": {"url": "https://chatgpt.com/"}}
+
+    monkeypatch.setattr(pipeline, "_prepare_paypal_browser_open_proxy", fake_prepare)
+    monkeypatch.setattr(pipeline, "open_paypal_checkout_browser", fake_open)
+    monkeypatch.setattr(pipeline, "_checkout_browser_open_config", lambda *_args, **_kwargs: str(pay_cfg))
+
+    result = pipeline._open_paypal_checkout_browser_with_us_retry(
+        str(pay_cfg),
+        json.loads(pay_cfg.read_text()),
+        json.loads(pay_cfg.read_text()),
+        "https://pay.openai.com/c/pay/cs_live_long",
+        timeout=600,
+    )
+
+    assert result["status"] == "checkout_completed"
+    assert prepare_calls[0]["exclude_proxies"] is None
+    assert prepare_calls[1]["force_refresh"] is True
+    assert prepare_calls[1]["exclude_proxies"][0]["proxy_address"] == "203.0.113.30"
 
 
 def test_card_open_checkout_url_uses_camoufox(monkeypatch, tmp_path):
@@ -871,6 +1138,7 @@ def test_card_open_checkout_url_uses_firefox_webextension(monkeypatch, tmp_path)
                 "open_profile_dir": str(profile_dir),
                 "firefox_binary": "/Applications/Firefox.app/Contents/MacOS/firefox",
                 "firefox_web_ext_command": "/usr/local/bin/web-ext",
+                "firefox_network_trace_path": str(tmp_path / "firefox-network.jsonl"),
                 "user_script_path": str(user_script),
             }
         },
@@ -899,6 +1167,46 @@ def test_card_open_checkout_url_uses_firefox_webextension(monkeypatch, tmp_path)
     assert "__ccpayUserScriptRunAt" in injected_script
     assert result["browser"] == "firefox"
     assert result["state"] == "checkout_opened"
+    assert result["network_trace_log"] == str(tmp_path / "firefox-network.jsonl")
+
+
+def test_card_open_checkout_url_does_not_trace_firefox_network_by_default(monkeypatch, tmp_path):
+    user_script = tmp_path / "cc.user.js"
+    user_script.write_text("window.__ccpayInjected = true;", encoding="utf-8")
+    profile_dir = tmp_path / "profile"
+    opened = {}
+
+    class FakeProc:
+        pid = 4321
+        returncode = 0
+
+    def fake_popen(cmd, **kwargs):
+        opened["cmd"] = cmd
+        opened["popen_kwargs"] = kwargs
+        return FakeProc()
+
+    monkeypatch.setattr(card.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(card, "time", types.SimpleNamespace(sleep=lambda _seconds: None, time=card.time.time))
+
+    result = card._open_checkout_url_in_firefox(
+        "https://pay.openai.com/c/pay/cs_live_long",
+        {
+            "paypal_browser": {
+                "open_browser": "firefox",
+                "open_keep_alive": False,
+                "open_profile_dir": str(profile_dir),
+                "firefox_binary": "/Applications/Firefox.app/Contents/MacOS/firefox",
+                "firefox_web_ext_command": "/usr/local/bin/web-ext",
+                "user_script_path": str(user_script),
+            }
+        },
+    )
+
+    extension_dir = Path(opened["cmd"][opened["cmd"].index("--source-dir") + 1])
+    background = (extension_dir / "background.js").read_text(encoding="utf-8")
+    assert 'const NETWORK_TRACE_CALLBACK_URL = "";' in background
+    assert not list((tmp_path / "logs").glob("firefox-network-*.jsonl"))
+    assert result["network_trace_log"] == ""
 
 
 def test_firefox_web_ext_command_falls_back_to_homebrew_path(monkeypatch):
@@ -931,6 +1239,84 @@ def test_firefox_extension_reports_chatgpt_completion(tmp_path):
     assert "http://127.0.0.1:54321/complete" in background
     assert "tok123" in background
     assert "chatgpt.com" in watcher
+
+
+def test_firefox_extension_records_interface_requests(tmp_path):
+    user_script = tmp_path / "cc.user.js"
+    user_script.write_text("window.__ccpayInjected = true;", encoding="utf-8")
+    trace_path = tmp_path / "firefox-network.jsonl"
+    server, _state, callback = card._start_firefox_checkout_completion_server(
+        enable_completion=False,
+        network_trace_path=str(trace_path),
+    )
+    try:
+        extension_dir = Path(card._write_firefox_checkout_extension(
+            {"paypal_browser": {"user_script_path": str(user_script)}},
+            str(tmp_path / "profile"),
+            completion_callback=callback,
+        ))
+        manifest = json.loads((extension_dir / "manifest.json").read_text(encoding="utf-8"))
+        background = (extension_dir / "background.js").read_text(encoding="utf-8")
+
+        assert "webRequest" in manifest["permissions"]
+        assert "<all_urls>" in manifest["permissions"]
+        assert "ccpay_trace_firefox_network" in background
+        assert "onBeforeRequest" in background
+        assert "onHeadersReceived" in background
+        assert "isLocalTraceCallbackUrl" in background
+
+        payload = {
+            "event": "request",
+            "requestId": "abc",
+            "method": "POST",
+            "type": "xmlhttprequest",
+            "url": "https://chatgpt.com/backend-api/test?code=secret-code&ok=1",
+            "requestHeaders": [
+                {"name": "Authorization", "value": "Bearer secret-token"},
+                {"name": "X-Test", "value": "visible"},
+            ],
+            "requestBody": {"formData": {"password": ["secret"], "name": ["Ada"]}},
+        }
+        request = card.urllib.request.Request(
+            callback["network_url"] + f"?token={callback['token']}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with card.urllib.request.urlopen(request, timeout=2) as resp:
+            assert resp.status == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    records = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines()]
+    assert records[0]["url"] == "https://chatgpt.com/backend-api/test?code=%3Credacted%3E&ok=1"
+    assert records[0]["requestHeaders"][0]["value"] == "<redacted>"
+    assert records[0]["requestHeaders"][1]["value"] == "visible"
+    assert records[0]["requestBody"]["formData"]["password"] == "<redacted>"
+    assert records[0]["requestBody"]["formData"]["name"] == ["Ada"]
+
+
+def test_firefox_extension_excludes_local_trace_callbacks(tmp_path):
+    user_script = tmp_path / "cc.user.js"
+    user_script.write_text("window.__ccpayInjected = true;", encoding="utf-8")
+    extension_dir = Path(card._write_firefox_checkout_extension(
+        {"paypal_browser": {"user_script_path": str(user_script)}},
+        str(tmp_path / "profile"),
+        completion_callback={
+            "url": "http://127.0.0.1:54321/complete",
+            "network_url": "http://127.0.0.1:54321/network",
+            "token": "tok123",
+        },
+    ))
+
+    background = (extension_dir / "background.js").read_text(encoding="utf-8")
+
+    assert "isLocalTraceCallbackUrl(parsed)" in background
+    assert "['127.0.0.1', 'localhost'].includes(parsed.hostname)" in background
+    assert "parsed.pathname === '/network'" in background
+    assert "parsed.pathname === '/complete'" in background
+    assert "parsed.pathname === '/restart'" in background
 
 
 def test_firefox_extension_refreshes_stripe_redirect_network_errors(tmp_path):
@@ -1002,6 +1388,134 @@ def test_firefox_extension_reports_paypal_generic_error_restart(tmp_path):
     assert "checkoutweb/genericError" in watcher
     assert "something went wrong" in watcher
     assert "ccpay_checkout_restart_requested" in watcher
+
+
+def test_firefox_extension_keeps_watching_delayed_paypal_chinese_generic_error(tmp_path):
+    user_script = tmp_path / "cc.user.js"
+    user_script.write_text("window.__ccpayInjected = true;", encoding="utf-8")
+    extension_dir = Path(card._write_firefox_checkout_extension(
+        {"paypal_browser": {"user_script_path": str(user_script)}},
+        str(tmp_path / "profile"),
+        completion_callback={"url": "http://127.0.0.1:54321/complete", "token": "tok123"},
+    ))
+
+    manifest = json.loads((extension_dir / "manifest.json").read_text(encoding="utf-8"))
+    watcher = (extension_dir / "paypal_refresh_watcher.js").read_text(encoding="utf-8")
+
+    assert any(
+        item["js"] == ["paypal_refresh_watcher.js"]
+        and "*://www.paypal.com/*" in item["matches"]
+        and "*://paypal.com/*" in item["matches"]
+        for item in manifest["content_scripts"]
+    )
+    assert "遇到了一些问题" in watcher
+    assert "请稍后重试" in watcher
+    assert "MutationObserver" in watcher
+    assert "setInterval" in watcher
+    assert "ccpay_checkout_restart_requested" in watcher
+
+
+def test_firefox_extension_restarts_when_hosted_checkout_lacks_paypal_option(tmp_path):
+    user_script = tmp_path / "cc.user.js"
+    user_script.write_text("window.__ccpayInjected = true;", encoding="utf-8")
+    extension_dir = Path(card._write_firefox_checkout_extension(
+        {"paypal_browser": {"user_script_path": str(user_script)}},
+        str(tmp_path / "profile"),
+        completion_callback={"url": "http://127.0.0.1:54321/complete", "token": "tok123"},
+    ))
+
+    manifest = json.loads((extension_dir / "manifest.json").read_text(encoding="utf-8"))
+    watcher = (extension_dir / "hosted_checkout_watcher.js").read_text(encoding="utf-8")
+
+    assert any(
+        item["js"] == ["hosted_checkout_watcher.js"]
+        and "*://pay.openai.com/*" in item["matches"]
+        for item in manifest["content_scripts"]
+    )
+    assert "hosted_paypal_option_missing" in watcher
+    assert "paypal-accordion-item-button" in watcher
+    assert "Payment method" in watcher
+    assert "ccpay_checkout_restart_requested" in watcher
+
+
+def test_firefox_extension_reports_paypal_security_challenge_restart(tmp_path):
+    user_script = tmp_path / "cc.user.js"
+    user_script.write_text("window.__ccpayInjected = true;", encoding="utf-8")
+    extension_dir = Path(card._write_firefox_checkout_extension(
+        {"paypal_browser": {"user_script_path": str(user_script)}},
+        str(tmp_path / "profile"),
+        completion_callback={"url": "http://127.0.0.1:54321/complete", "token": "tok123"},
+    ))
+
+    watcher = (extension_dir / "paypal_refresh_watcher.js").read_text(encoding="utf-8")
+
+    assert "paypal_security_challenge_blocked" in watcher
+    assert "security challenge" in watcher
+    assert "无法加载安全挑战" in watcher
+    assert "ccpay_checkout_restart_requested" in watcher
+
+
+def test_firefox_extension_watches_paypal_ddc_iframe_for_security_challenge(tmp_path):
+    user_script = tmp_path / "cc.user.js"
+    user_script.write_text("window.__ccpayInjected = true;", encoding="utf-8")
+    extension_dir = Path(card._write_firefox_checkout_extension(
+        {"paypal_browser": {"user_script_path": str(user_script)}},
+        str(tmp_path / "profile"),
+        completion_callback={"url": "http://127.0.0.1:54321/complete", "token": "tok123"},
+    ))
+
+    manifest = json.loads((extension_dir / "manifest.json").read_text(encoding="utf-8"))
+    watcher = (extension_dir / "paypal_security_challenge_watcher.js").read_text(encoding="utf-8")
+
+    assert any(
+        item["js"] == ["paypal_security_challenge_watcher.js"]
+        and item["all_frames"] is True
+        and "*://geo.ddc.paypal.com/captcha/*" in item["matches"]
+        for item in manifest["content_scripts"]
+    )
+    assert "paypal_security_challenge_blocked" in watcher
+    assert "您已被阻止" in watcher
+    assert "ccpay_checkout_restart_requested" in watcher
+
+
+def test_firefox_restart_callback_accepts_paypal_ddc_iframe_url():
+    server, state, callback = card._start_firefox_checkout_completion_server()
+    try:
+        request = card.urllib.request.Request(
+            callback["url"].replace("/complete", "/restart")
+            + f"?token={callback['token']}"
+            + "&reason=paypal_security_challenge_blocked"
+            + "&url=https%3A%2F%2Fgeo.ddc.paypal.com%2Fcaptcha%2F%3FinitialCid%3Dtest",
+            method="POST",
+        )
+        with card.urllib.request.urlopen(request, timeout=2) as resp:
+            assert resp.status == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert state["restart_requested"] is True
+    assert state["restart_reason"] == "paypal_security_challenge_blocked"
+
+
+def test_firefox_restart_callback_accepts_hosted_checkout_url():
+    server, state, callback = card._start_firefox_checkout_completion_server()
+    try:
+        request = card.urllib.request.Request(
+            callback["url"].replace("/complete", "/restart")
+            + f"?token={callback['token']}"
+            + "&reason=hosted_paypal_option_missing"
+            + "&url=https%3A%2F%2Fpay.openai.com%2Fc%2Fpay%2Fcs_live_test",
+            method="POST",
+        )
+        with card.urllib.request.urlopen(request, timeout=2) as resp:
+            assert resp.status == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert state["restart_requested"] is True
+    assert state["restart_reason"] == "hosted_paypal_option_missing"
 
 
 def test_firefox_open_marks_completed_after_chatgpt_callback(monkeypatch, tmp_path):
@@ -1117,6 +1631,137 @@ def test_firefox_open_restarts_after_paypal_generic_error_callback(monkeypatch, 
     assert result["url"] == "https://chatgpt.com/"
     assert opened["popen_calls"] == 2
     assert opened["stopped"] == 2
+
+
+def test_firefox_open_times_out_and_closes_checkout_process(monkeypatch, tmp_path):
+    user_script = tmp_path / "cc.user.js"
+    user_script.write_text("window.__ccpayInjected = true;", encoding="utf-8")
+    opened = {"popen_calls": 0, "stopped": 0}
+
+    class FakeProc:
+        pid = 4501
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+            return 0
+
+    class FakeEvent:
+        def wait(self, timeout=None):
+            return False
+
+    class FakeServer:
+        def shutdown(self):
+            pass
+
+        def server_close(self):
+            pass
+
+    def fake_popen(_cmd, **_kwargs):
+        opened["popen_calls"] += 1
+        return FakeProc()
+
+    def fake_start_server(**_kwargs):
+        return (
+            FakeServer(),
+            {"event": FakeEvent(), "completed": False, "restart_requested": False},
+            {"url": "http://127.0.0.1:54321/complete", "token": "tok"},
+        )
+
+    def fake_stop(proc, log_path, wait_timeout=5.0):
+        opened["stopped"] += 1
+        proc.returncode = 0
+
+    times = iter([100.0, 102.0, 103.0])
+    monkeypatch.setattr(card.time, "time", lambda: next(times, 103.0))
+    monkeypatch.setattr(card.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(card, "_start_firefox_checkout_completion_server", fake_start_server)
+    monkeypatch.setattr(card, "_stop_firefox_checkout_process", fake_stop)
+
+    result = card._open_checkout_url_in_firefox(
+        "https://pay.openai.com/c/pay/cs_live_long",
+        {
+            "paypal_browser": {
+                "open_browser": "firefox",
+                "open_keep_alive": True,
+                "checkout_browser_timeout_s": 1,
+                "firefox_binary": "/Applications/Firefox.app/Contents/MacOS/firefox",
+                "firefox_web_ext_command": "/usr/local/bin/web-ext",
+                "user_script_path": str(user_script),
+            }
+        },
+    )
+
+    assert result["state"] == "checkout_browser_timeout"
+    assert result["reason"] == "超时pay失败,请重试"
+    assert result["timeout_s"] == 1
+    assert opened == {"popen_calls": 1, "stopped": 1}
+
+
+def test_firefox_open_returns_restart_request_to_parent_when_configured(monkeypatch, tmp_path):
+    user_script = tmp_path / "cc.user.js"
+    user_script.write_text("window.__ccpayInjected = true;", encoding="utf-8")
+    opened = {"popen_calls": 0, "stopped": 0}
+
+    class FakeProc:
+        pid = 4401
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+            return 0
+
+    def fake_popen(cmd, **_kwargs):
+        opened["popen_calls"] += 1
+        extension_dir = Path(cmd[cmd.index("--source-dir") + 1])
+        background = (extension_dir / "background.js").read_text(encoding="utf-8")
+        callback_url = re.search(r'COMPLETION_CALLBACK_URL = "([^"]+)"', background).group(1)
+        token = re.search(r'COMPLETION_CALLBACK_TOKEN = "([^"]+)"', background).group(1)
+        restart_url = callback_url.replace("/complete", "/restart")
+        request = card.urllib.request.Request(
+            f"{restart_url}?token={token}"
+            "&reason=paypal_generic_error"
+            "&url=https%3A%2F%2Fwww.paypal.com%2Fpay%3Ftoken%3DBA-test",
+            method="POST",
+        )
+        with card.urllib.request.urlopen(request, timeout=2) as resp:
+            assert resp.status == 200
+        return FakeProc()
+
+    def fake_stop(proc, log_path, wait_timeout=5.0):
+        opened["stopped"] += 1
+        proc.returncode = 0
+
+    monkeypatch.setattr(card.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(card, "_stop_firefox_checkout_process", fake_stop)
+    monkeypatch.setattr(card.time, "sleep", lambda _seconds: None)
+
+    result = card._open_checkout_url_in_firefox(
+        "https://pay.openai.com/c/pay/cs_live_long",
+        {
+            "paypal_browser": {
+                "open_browser": "firefox",
+                "open_keep_alive": True,
+                "firefox_restart_returns_to_parent": True,
+                "firefox_paypal_generic_error_restart_attempts": 0,
+                "firefox_binary": "/Applications/Firefox.app/Contents/MacOS/firefox",
+                "firefox_web_ext_command": "/usr/local/bin/web-ext",
+                "user_script_path": str(user_script),
+            }
+        },
+    )
+
+    assert result["state"] == "checkout_restart_requested"
+    assert result["reason"] == "paypal_generic_error"
+    assert result["url"] == "https://www.paypal.com/pay?token=BA-test"
+    assert opened["popen_calls"] == 1
+    assert opened["stopped"] == 1
 
 
 def test_firefox_open_terminates_process_group_after_chatgpt_callback(monkeypatch, tmp_path):
@@ -1279,6 +1924,104 @@ def test_keep_open_confirms_before_failing_on_paypal_something_went_wrong(monkey
     assert opened["sleep_calls"] >= 2
 
 
+def test_keep_open_detects_paypal_security_challenge_blocked_text():
+    state = {
+        "readyState": "complete",
+        "isPaypal": True,
+        "url": "https://www.paypal.com/authflow/challenge",
+        "bodySnippet": "PayPal 您已被阻止。 我们无法加载安全挑战。 遇到问题？ 提交反馈",
+        "controls": "",
+    }
+
+    assert card._checkout_paypal_terminal_error(state) == "security_challenge_blocked"
+
+
+def test_keep_open_restarts_when_hosted_checkout_lacks_paypal_option(monkeypatch):
+    opened = {"sleep_calls": 0, "now": 1000.0}
+
+    class FakePage:
+        url = "https://pay.openai.com/c/pay/cs_live_card_only"
+
+        def is_closed(self):
+            return False
+
+        def on(self, *_args):
+            pass
+
+        def evaluate(self, script):
+            if "window.__ccpayPageRuntimeState" in script:
+                return {
+                    "url": self.url,
+                    "pageUrl": self.url,
+                    "readyState": "complete",
+                    "isPaypal": False,
+                    "isCheckout": True,
+                    "isChatgpt": False,
+                    "gmReady": True,
+                    "wrapperLoaded": True,
+                    "userScriptRun": True,
+                    "paypalWatcher": False,
+                    "hostedPayPalOptionMissing": True,
+                    "bodyTextLength": 180,
+                    "bodySnippet": "Payment method Card Card information Billing address",
+                    "controls": "Card | Card information | Cardholder name | Billing address",
+                }
+            return None
+
+    class FakeContext:
+        pages = [FakePage()]
+
+        def close(self):
+            opened["closed"] = True
+
+    def fake_sleep(_seconds):
+        opened["sleep_calls"] += 1
+        opened["now"] += 1
+
+    monkeypatch.setenv("PAYPAL_CHECKOUT_MISSING_PAYPAL_CONFIRM_SECONDS", "1")
+    monkeypatch.setattr(card, "time", types.SimpleNamespace(sleep=fake_sleep, time=lambda: opened["now"]))
+
+    result = card._wait_for_camoufox_close(FakeContext(), None)
+
+    assert result["state"] == "checkout_restart_requested"
+    assert result["reason"] == "hosted_paypal_option_missing"
+    assert opened["closed"] is True
+    assert opened["sleep_calls"] >= 1
+
+
+def test_paypal_security_challenge_blocked_text_helper_matches_agreement_page():
+    body = "PayPal 您已被阻止。 我们无法加载安全挑战。 遇到问题？ 提交反馈 ID: 1455519b"
+
+    assert card._is_paypal_security_challenge_blocked_text(body) is True
+
+
+def test_paypal_security_challenge_blocked_page_detects_ddc_iframe_text():
+    class FakeFrame:
+        def __init__(self, url, text):
+            self.url = url
+            self._text = text
+
+        def inner_text(self, selector, timeout=1000):
+            assert selector == "body"
+            return self._text
+
+    class FakePage:
+        url = "https://www.paypal.com/agreements/approve?ba_token=BA-test"
+        frames = [
+            FakeFrame(url, "PayPal agreement page"),
+            FakeFrame(
+                "https://geo.ddc.paypal.com/captcha/?initialCid=test",
+                "PayPal 您已被阻止。 我们无法加载安全挑战。 遇到问题？ 提交反馈",
+            ),
+        ]
+
+        def inner_text(self, selector, timeout=1000):
+            assert selector == "body"
+            return "PayPal agreement page"
+
+    assert card._paypal_security_challenge_blocked_page(FakePage()) is True
+
+
 def test_keep_open_ignores_loading_paypal_initial_data_error_text(monkeypatch):
     opened = {"sleep_calls": 0}
 
@@ -1375,6 +2118,7 @@ def test_checkout_config_parser_normalizes_sms_and_card_pool():
     assert parsed["cards"] == [{
         "number": "4418382436842835",
         "name": "Manlio Toscani",
+        "email": "",
         "address": "235 Hidden Meadow Drive",
         "cvv": "447",
         "expiry": "06 / 28",
@@ -1387,6 +2131,14 @@ def test_checkout_config_parser_normalizes_sms_and_card_pool():
         "state": "CA",
         "postal_code": "94105",
     }
+    assert parsed["billing_address_pool"][0] == parsed["billing_address"]
+    assert {
+        "country": "US",
+        "line1": "350 5th Ave",
+        "city": "New York",
+        "state": "NY",
+        "postal_code": "10118",
+    } in parsed["billing_address_pool"]
 
 
 def test_checkout_config_parser_accepts_billing_address_override():
@@ -1408,6 +2160,52 @@ def test_checkout_config_parser_accepts_billing_address_override():
         "state": "NY",
         "postal_code": "10001",
     }
+    assert parsed["billing_address_pool"][0] == parsed["billing_address"]
+    assert len(parsed["billing_address_pool"]) >= 4
+
+
+def test_checkout_config_parser_keeps_custom_address_first_before_fallback_pool():
+    parsed = card._checkout_userscript_runtime_config({
+        "paypal_browser": {
+            "checkout_billing_address": {
+                "address": "1 Bad Match Road",
+                "city": "New York",
+                "state": "Arizona",
+                "zip": "22000",
+            },
+        }
+    })
+
+    assert parsed["billing_address_pool"][0] == {
+        "country": "US",
+        "line1": "1 Bad Match Road",
+        "city": "New York",
+        "state": "AZ",
+        "postal_code": "22000",
+    }
+    assert {
+        "country": "US",
+        "line1": "101 Mission St",
+        "city": "San Francisco",
+        "state": "CA",
+        "postal_code": "94105",
+    } in parsed["billing_address_pool"][1:]
+
+
+def test_checkout_uploaded_script_uses_billing_address_line_for_paypal_line1():
+    adapted = card._adapt_checkout_userscript_runtime_values(
+        "fill('billingLine1', addr.street);",
+        {
+            "cards": [{"address": "235 Hidden Meadow Drive"}],
+            "card_index": 0,
+            "billing_address": {
+                "line1": "101 Mission St",
+            },
+        },
+    )
+
+    assert "101 Mission St" in adapted
+    assert "235 Hidden Meadow Drive" not in adapted
 
 
 def test_checkout_config_parser_accepts_json_card_pool():
@@ -1429,6 +2227,7 @@ def test_checkout_config_parser_accepts_json_card_pool():
     assert parsed["cards"] == [{
         "number": "4111111111111111",
         "name": "Test User",
+        "email": "",
         "address": "123 Test Street",
         "cvv": "123",
         "expiry": "01 / 30",
@@ -1458,6 +2257,7 @@ def test_checkout_runtime_uses_payment_config_cards_when_browser_pool_empty(monk
     assert parsed["cards"] == [{
         "number": "4242424242424242",
         "name": "JOHN DOE",
+        "email": "",
         "address": "1 Example Street",
         "cvv": "123",
         "expiry": "12 / 30",
@@ -1509,6 +2309,7 @@ def test_checkout_runtime_generates_cards_when_checkout_pool_is_empty(monkeypatc
     assert parsed["cards"] == [{
         "number": "5555555555554444",
         "name": "Generated User",
+        "email": "",
         "address": "",
         "cvv": "321",
         "expiry": "12 / 27",
@@ -1706,6 +2507,42 @@ def test_checkout_userscript_wrapper_includes_runtime_sms_and_card_helpers(monke
     assert "CONFIG.cardNumber" in wrapper
     assert "4418382436842835" in wrapper
     assert "9432874284" in wrapper
+    assert "contact_email" in wrapper
+
+
+def test_checkout_userscript_runtime_config_includes_contact_email(monkeypatch, tmp_path):
+    monkeypatch.setattr(card, "_OUTPUT_DIR", str(tmp_path))
+    runtime = card._checkout_userscript_runtime_config({
+        "paypal_browser": {
+            "checkout_card_pool_text": (
+                "NUMBER : 4418382436842835\n"
+                "CVV/CVC : 447\n"
+                "EXPIRY : 06/2028\n"
+                "EMAIL : chosen@example.com"
+            ),
+        }
+    }, advance_pool=False)
+
+    assert runtime["contact_email"] == "chosen@example.com"
+
+
+def test_checkout_userscript_runtime_config_generates_contact_email_when_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr(card, "_OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(card.random, "randint", lambda a, b: 8)
+    monkeypatch.setattr(card.random, "choices", lambda _seq, k=0: list("abc123xy"))
+    monkeypatch.setattr(card.random, "choice", lambda seq: seq[0])
+
+    runtime = card._checkout_userscript_runtime_config({
+        "paypal_browser": {
+            "checkout_card_pool_text": (
+                "NUMBER : 4418382436842835\n"
+                "CVV/CVC : 447\n"
+                "EXPIRY : 06/2028"
+            ),
+        }
+    }, advance_pool=False)
+
+    assert runtime["contact_email"] == "abc123xy@gmail.com"
 
 
 def test_checkout_userscript_init_scripts_skip_captcha_and_child_frames(monkeypatch, tmp_path):
@@ -1759,6 +2596,7 @@ def test_checkout_userscript_retries_paypal_sms_after_rejected_code(monkeypatch,
 
     wrapper = bundle["wrapped_script"]
     assert "Check the code and try again" in wrapper
+    assert "Get a new code" in wrapper
     assert 'button[data-testid="resend-link"]' in wrapper
     assert "clickPayPalOtpResend" in wrapper
     assert "rememberRejectedCheckoutSmsCode" in wrapper
@@ -1767,6 +2605,151 @@ def test_checkout_userscript_retries_paypal_sms_after_rejected_code(monkeypatch,
     assert "setTimeout(() => {" in wrapper
     assert "5000" in wrapper
     assert "fillCheckoutSmsCode('resend-after-rejected', true)" in wrapper
+
+
+def test_checkout_userscript_resends_paypal_sms_after_otp_wait_timeout(monkeypatch, tmp_path):
+    opened = {}
+    user_script = tmp_path / "cc.user.js"
+    user_script.write_text("window.__ccpayInjected = true;", encoding="utf-8")
+
+    class FakeContext:
+        def expose_function(self, name, callback):
+            opened.setdefault("exposed", {})[name] = callback
+
+        def expose_binding(self, name, callback):
+            opened.setdefault("bindings", {})[name] = callback
+
+        def add_init_script(self, script):
+            opened.setdefault("init_scripts", []).append(script)
+
+    bundle = card._install_checkout_userscript(FakeContext(), {
+        "paypal_browser": {
+            "user_script_path": str(user_script),
+            "checkout_sms_text": "+15724005763----https://sms.qiqicdn1.cf/api/get_sms?key=abc",
+        }
+    })
+
+    wrapper = bundle["wrapped_script"]
+    assert "checkoutSmsNeedsTimedResend" in wrapper
+    assert "window.__ccpayCheckoutSmsOtpSeenAt" in wrapper
+    assert "60000" in wrapper
+    assert "clickPayPalOtpResend('otp-wait-timeout', true)" in wrapper
+    assert "checkout sms wait timed out" in wrapper
+
+
+def test_checkout_userscript_fixes_paypal_required_state_dropdown(monkeypatch, tmp_path):
+    opened = {}
+    user_script = tmp_path / "cc.user.js"
+    user_script.write_text("window.__ccpayInjected = true;", encoding="utf-8")
+
+    class FakeContext:
+        def expose_function(self, name, callback):
+            opened.setdefault("exposed", {})[name] = callback
+
+        def expose_binding(self, name, callback):
+            opened.setdefault("bindings", {})[name] = callback
+
+        def add_init_script(self, script):
+            opened.setdefault("init_scripts", []).append(script)
+
+    bundle = card._install_checkout_userscript(FakeContext(), {
+        "paypal_browser": {
+            "user_script_path": str(user_script),
+            "checkout_billing_address": {
+                "address": "612 Late Avenue",
+                "city": "Washington",
+                "state": "DC",
+                "zip": "20005",
+            },
+        }
+    })
+
+    wrapper = bundle["wrapped_script"]
+    assert "fixPayPalRequiredState" in wrapper
+    assert "paypal state selected reason=" in wrapper
+    assert "This is required" in wrapper
+    assert "addr.state" in wrapper
+    assert "clickPayPalCheckoutSubmit" in wrapper
+    assert "fixPayPalRequiredState('compat-loop')" in wrapper
+
+
+def test_checkout_userscript_retries_paypal_address_after_address_error(monkeypatch, tmp_path):
+    opened = {}
+    user_script = tmp_path / "cc.user.js"
+    user_script.write_text("window.__ccpayInjected = true;", encoding="utf-8")
+
+    class FakeContext:
+        def expose_function(self, name, callback):
+            opened.setdefault("exposed", {})[name] = callback
+
+        def expose_binding(self, name, callback):
+            opened.setdefault("bindings", {})[name] = callback
+
+        def add_init_script(self, script):
+            opened.setdefault("init_scripts", []).append(script)
+
+    bundle = card._install_checkout_userscript(FakeContext(), {
+        "paypal_browser": {
+            "user_script_path": str(user_script),
+            "checkout_billing_address": {
+                "address": "612 Late Avenue",
+                "city": "Washington",
+                "state": "DC",
+                "zip": "20005",
+            },
+        }
+    })
+
+    wrapper = bundle["wrapped_script"]
+    assert "payPalAddressRejected" in wrapper
+    assert "Check\\s+the\\s+address\\s+you\\s+entered" in wrapper
+    assert "pageLevelError.invalidAddress" in wrapper
+    assert "billing_address_pool" in wrapper
+    assert "window.__ccpayHostedBillingAddressIndex" in wrapper
+    assert "advanceHostedBillingAddress(reason)" in wrapper
+    assert "setFieldValue(addressField, billingAddr.line1 || '')" in wrapper
+    assert "setFieldValue(addressField, card.address || '')" not in wrapper
+    assert "fillPayPalFromCheckoutConfig(reason, true)" in wrapper
+    assert "retryPayPalRejectedAddress('compat-loop')" in wrapper
+    assert "paypal address retry prepared" in wrapper
+    assert "clickPayPalCheckoutSubmit(reason + '-resubmit')" in wrapper
+
+
+def test_checkout_userscript_fills_hosted_contact_email(monkeypatch, tmp_path):
+    opened = {}
+    monkeypatch.setattr(card, "_OUTPUT_DIR", str(tmp_path))
+    user_script = tmp_path / "cc.user.js"
+    user_script.write_text("window.__ccpayInjected = true;", encoding="utf-8")
+
+    class FakeContext:
+        def expose_function(self, name, callback):
+            opened.setdefault("exposed", {})[name] = callback
+
+        def expose_binding(self, name, callback):
+            opened.setdefault("bindings", {})[name] = callback
+
+        def add_init_script(self, script):
+            opened.setdefault("init_scripts", []).append(script)
+
+    bundle = card._install_checkout_userscript(FakeContext(), {
+        "paypal_browser": {
+            "user_script_path": str(user_script),
+            "checkout_card_pool_text": (
+                "NUMBER : 4418382436842835\n"
+                "CVV/CVC : 447\n"
+                "EXPIRY : 06/2028\n"
+                "EMAIL : hosted-contact@example.com"
+            ),
+        }
+    })
+
+    wrapper = bundle["wrapped_script"]
+    assert "fillHostedContactEmail" in wrapper
+    assert "Contact information" in wrapper
+    assert "required-email-fieldset" in wrapper
+    assert "hosted-contact@example.com" in wrapper
+    assert "fillHostedContactEmail('hosted-compat')" in wrapper
+    assert "fillHostedContactEmail(reason)" in wrapper
 
 
 def test_checkout_userscript_adapter_broadens_paypal_next_page_paths():

@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS registered_accounts (
   account_identifier_type TEXT DEFAULT 'email',
   account_identifier TEXT DEFAULT '',
   bound_email TEXT DEFAULT '',
+  workspace_id TEXT DEFAULT '',
   phone_number TEXT DEFAULT '',
   phone_activation_id TEXT DEFAULT '',
   phone_country_id TEXT DEFAULT '',
@@ -159,7 +160,7 @@ def _email(value: Any) -> str:
 
 _REGISTERED_ACCOUNT_SELECT = """
 SELECT id, email, signup_method, account_identifier_type, account_identifier,
-       bound_email, phone_number, phone_activation_id, phone_country_id,
+       bound_email, workspace_id, phone_number, phone_activation_id, phone_country_id,
        phone_country_label, ts, password, session_token, access_token,
        device_id, csrf_token, id_token, refresh_token, cookie_header,
        last_check_at, last_check_status, last_check_message
@@ -201,6 +202,7 @@ class Database:
             ("account_identifier_type", "TEXT DEFAULT 'email'"),
             ("account_identifier", "TEXT DEFAULT ''"),
             ("bound_email", "TEXT DEFAULT ''"),
+            ("workspace_id", "TEXT DEFAULT ''"),
             ("phone_number", "TEXT DEFAULT ''"),
             ("phone_activation_id", "TEXT DEFAULT ''"),
             ("phone_country_id", "TEXT DEFAULT ''"),
@@ -340,10 +342,10 @@ class Database:
                 """
                 INSERT INTO registered_accounts(
                   email, signup_method, account_identifier_type, account_identifier,
-                  bound_email, phone_number, phone_activation_id, phone_country_id,
+                  bound_email, workspace_id, phone_number, phone_activation_id, phone_country_id,
                   phone_country_label, ts, password, session_token, access_token, device_id,
                   csrf_token, id_token, refresh_token, cookie_header, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     email,
@@ -351,6 +353,7 @@ class Database:
                     identifier_type,
                     account_identifier,
                     bound_email,
+                    _text(row.get("workspace_id")),
                     phone_number,
                     _text(row.get("phone_activation_id")),
                     _text(row.get("phone_country_id")),
@@ -466,7 +469,7 @@ class Database:
         account = self.find_latest_registered_account_by_identifier(identifier, identifier_type)
         if not account or not isinstance(auth, dict):
             return 0
-        allowed = ("session_token", "access_token", "device_id", "csrf_token", "id_token", "cookie_header")
+        allowed = ("session_token", "access_token", "device_id", "csrf_token", "id_token", "cookie_header", "workspace_id")
         updates = [(key, _text(auth.get(key))) for key in allowed if key in auth]
         if not updates:
             return 0
@@ -534,6 +537,18 @@ class Database:
         with self._conn() as c:
             cur = c.execute(
                 "UPDATE registered_accounts SET phone_number = ? WHERE id = ?",
+                (target, int(account_id)),
+            )
+        return cur.rowcount > 0
+
+    def update_registered_account_workspace_id(self, account_id: int, workspace_id: str) -> bool:
+        """Persist the ChatGPT account/workspace id discovered after registration."""
+        target = _text(workspace_id).strip()
+        if not account_id or not target:
+            return False
+        with self._conn() as c:
+            cur = c.execute(
+                "UPDATE registered_accounts SET workspace_id = ? WHERE id = ?",
                 (target, int(account_id)),
             )
         return cur.rowcount > 0

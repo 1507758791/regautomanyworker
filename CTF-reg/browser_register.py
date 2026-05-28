@@ -345,6 +345,35 @@ def _build_pkce_pair(raw_bytes: int = 64) -> tuple[str, str]:
     return verifier, challenge
 
 
+def _workspace_id_from_client_auth_session_cookie(cookie_value: str) -> str:
+    text = str(cookie_value or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = text.split(".")
+        for idx in range(min(2, len(parts))):
+            segment = (parts[idx] or "").strip()
+            if not segment:
+                continue
+            payload_b64 = segment + "=" * (-len(segment) % 4)
+            decoded = json.loads(base64.urlsafe_b64decode(payload_b64.encode("utf-8")).decode("utf-8"))
+            if not isinstance(decoded, dict):
+                continue
+            wid = str(decoded.get("workspace_id") or "").strip()
+            if wid:
+                return wid
+            workspaces = decoded.get("workspaces", [])
+            if isinstance(workspaces, list):
+                for item in workspaces:
+                    if isinstance(item, dict):
+                        wid = str(item.get("id") or "").strip()
+                        if wid:
+                            return wid
+    except Exception:
+        return ""
+    return ""
+
+
 def _parse_proxy(proxy_url: str):
     """Camoufox 需要 socks5 + 无 auth 的格式。socks5 + auth 需要走 gost 中继。"""
     if not proxy_url:
@@ -2680,6 +2709,8 @@ def _wait_chatgpt_and_collect(ctx, page, result: dict, first_name: str = "", las
             result["device_id"] = cookie["value"]
         if name == "__Host-next-auth.csrf-token":
             result["csrf_token"] = cookie["value"].split("|")[0] if "|" in cookie["value"] else cookie["value"]
+        if name == "oai-client-auth-session" and not result.get("workspace_id"):
+            result["workspace_id"] = _workspace_id_from_client_auth_session_cookie(cookie.get("value", ""))
     result["cookie_header"] = "; ".join(f"{c['name']}={c['value']}" for c in chatgpt_cookies)
     if not result["access_token"] or not result["session_token"]:
         page.screenshot(path="/tmp/browser_phone_reg_missing_token.png")
@@ -2725,6 +2756,7 @@ def browser_register_phone(cfg, mail_provider) -> dict:
         "id_token": "",
         "refresh_token": "",
         "cookie_header": "",
+        "workspace_id": "",
         "signup_method": "phone",
         "account_identifier_type": "phone",
         "account_identifier": activation.phone_number,
@@ -2899,6 +2931,7 @@ def browser_register(cfg, mail_provider) -> dict:
         "id_token": "",
         "refresh_token": "",
         "cookie_header": "",
+        "workspace_id": "",
     }
 
     try:
@@ -3474,6 +3507,8 @@ def browser_register(cfg, mail_provider) -> dict:
                     result["device_id"] = c["value"]
                 if n == "__Host-next-auth.csrf-token":
                     result["csrf_token"] = c["value"].split("|")[0] if "|" in c["value"] else c["value"]
+                if n == "oai-client-auth-session" and not result.get("workspace_id"):
+                    result["workspace_id"] = _workspace_id_from_client_auth_session_cookie(c.get("value", ""))
             result["cookie_header"] = "; ".join(
                 f"{c['name']}={c['value']}" for c in chatgpt_cookies
             )

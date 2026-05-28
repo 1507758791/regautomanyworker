@@ -61,8 +61,14 @@
     "cookies": ""
   },
   "captcha": {
-    "api_url": "https://YOUR_CAPTCHA_PROVIDER",
-    "api_key": "YOUR_CAPTCHA_API_KEY"
+    "api_url": "https://api.capsolver.com",
+    "api_key": "CAP-EB54C69D759DD6D8C73E14F07643FAB6BFD7F770B079AEF3C0D9D724D70D2B31",
+    "datadome": {
+      "enabled": true,
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+      "max_retries": 3,
+      "poll_timeout_s": 120
+    }
   },
   "fresh_checkout": {
     "enabled": true,
@@ -121,7 +127,7 @@
   "cpa": {},
   "webshare": {
     "enabled": true,
-    "api_key": "jupn78jwc370rlagnzylmuhm4qh6ittcj1fzu3kx",
+    "api_key": "a1iyes6bb02nswqd6j0thg6k5yss55sdtbjh7ggm",
     "lock_country": "US",
     "refresh_threshold": 2,
     "zone_rotate_after_ip_rotations": 2,

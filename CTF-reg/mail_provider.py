@@ -259,6 +259,15 @@ def _checkout_icloud_alias() -> str:
     return checkout_icloud_fresh_email()
 
 
+def _is_already_registered_error(error: str) -> bool:
+    text = str(error or "").lower()
+    return (
+        "user_already_exists" in text
+        or "account already exists for this email" in text
+        or "please login instead" in text
+    )
+
+
 def release_icloud_alias(email_addr: str, *, success: bool, error: str = "") -> bool:
     """Mark an X7 iCloud email used on success, or put it back on failure."""
     target = (email_addr or "").strip().lower()
@@ -266,6 +275,8 @@ def release_icloud_alias(email_addr: str, *, success: bool, error: str = "") -> 
         return False
     if success:
         return _mark_icloud_email_used(target)
+    if _is_already_registered_error(error):
+        return mark_icloud_email_registered(target)
     return _release_icloud_email_to_fresh(target)
 
 

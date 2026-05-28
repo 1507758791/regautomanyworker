@@ -62,6 +62,25 @@ _OUTPUT_DIR = os.path.abspath(os.path.expanduser(
 os.makedirs(os.path.join(_OUTPUT_DIR, "logs"), exist_ok=True)
 LOG_FILE = os.path.join(_OUTPUT_DIR, "logs", "card.log")
 _CHECKOUT_POOL_LOCK = threading.Lock()
+_FIREFOX_NETWORK_TRACE_SENSITIVE_KEYS = {
+    "access_token",
+    "api_key",
+    "authorization",
+    "card",
+    "code",
+    "cookie",
+    "credential",
+    "cvc",
+    "cvv",
+    "email",
+    "otp",
+    "pass",
+    "password",
+    "refresh_token",
+    "session",
+    "token",
+}
+_FIREFOX_NETWORK_TRACE_TYPES = {"xmlhttprequest", "fetch", "websocket", "ping", "beacon", "other"}
 
 # 让 `from cf_kv_otp_provider import ...` 在 card.py 直接执行/被 pipeline 子进程
 # 拉起时都能命中 `CTF-reg/` 下的实现。否则 RT / PayPal OTP 会在
@@ -117,6 +136,93 @@ def _log_response(resp: requests.Response, tag: str = ""):
     _log_raw(f"{'─'*70}\n")
 
 
+def _firefox_network_trace_path(browser_cfg: dict) -> str:
+    """Return the configured JSONL path for optional native Firefox network capture."""
+    configured = str((browser_cfg or {}).get("firefox_network_trace_path") or "").strip()
+    if configured:
+        return os.path.abspath(os.path.expanduser(configured))
+    return ""
+
+
+def _firefox_trace_key_is_sensitive(key: str) -> bool:
+    """Match token-like field names without depending on an exact vendor schema."""
+    lowered = str(key or "").lower()
+    return any(part in lowered for part in _FIREFOX_NETWORK_TRACE_SENSITIVE_KEYS)
+
+
+def _firefox_trace_mask_scalar(value):
+    """Keep interface logs useful while avoiding raw secrets in JSONL output."""
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if not text:
+        return value
+    if len(text) > 1200:
+        return text[:1200] + f"...<truncated {len(text) - 1200} chars>"
+    return value
+
+
+def _firefox_trace_sanitize(value, key: str = ""):
+    """Recursively redact sensitive request metadata before writing it to disk."""
+    if _firefox_trace_key_is_sensitive(key):
+        return "<redacted>"
+    if isinstance(value, dict):
+        return {str(k): _firefox_trace_sanitize(v, str(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_firefox_trace_sanitize(item, key) for item in value[:80]]
+    return _firefox_trace_mask_scalar(value)
+
+
+def _firefox_trace_sanitize_url(url: str) -> str:
+    """Redact sensitive query parameters while preserving host/path for debugging."""
+    parsed = urllib.parse.urlsplit(str(url or ""))
+    if not parsed.query:
+        return str(url or "")
+    query = []
+    for key, value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+        safe_value = "<redacted>" if _firefox_trace_key_is_sensitive(key) else _firefox_trace_mask_scalar(value)
+        query.append((key, safe_value))
+    return urllib.parse.urlunsplit(parsed._replace(query=urllib.parse.urlencode(query, doseq=True)))
+
+
+def _firefox_trace_sanitize_headers(headers):
+    """Normalize Firefox webRequest headers and redact cookie/auth values."""
+    safe = []
+    for item in headers or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "")
+        value = item.get("value", "")
+        safe.append({"name": name, "value": _firefox_trace_sanitize(value, name)})
+    return safe
+
+
+def _firefox_trace_sanitize_record(payload: dict) -> dict:
+    """Build the compact JSONL record stored for each native Firefox API event."""
+    record = dict(payload or {})
+    record["ts"] = datetime.now().isoformat()
+    if "url" in record:
+        record["url"] = _firefox_trace_sanitize_url(str(record.get("url") or ""))
+    for header_key in ("requestHeaders", "responseHeaders"):
+        if header_key in record:
+            record[header_key] = _firefox_trace_sanitize_headers(record.get(header_key))
+    if "requestBody" in record:
+        record["requestBody"] = _firefox_trace_sanitize(record.get("requestBody"))
+    if "error" in record:
+        record["error"] = str(record.get("error") or "")[:300]
+    return record
+
+
+def _append_firefox_network_trace(path: str, payload: dict) -> None:
+    """Append one sanitized Firefox interface event to a JSONL trace file."""
+    if not path:
+        return
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    record = _firefox_trace_sanitize_record(payload)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+
+
 def _describe_challenge_artifact(name: str, value: str) -> str:
     value = str(value or "")
     prefix = value[:3] if len(value) >= 3 else value
@@ -136,6 +242,52 @@ class CheckoutSessionInactive(RuntimeError):
 class FreshCheckoutAuthError(RuntimeError):
     """无法通过 ChatGPT 侧生成 fresh checkout。"""
     pass
+
+
+def _is_paypal_security_challenge_blocked_text(value: str) -> bool:
+    """Detect PayPal's terminal security-challenge block page in any browser flow."""
+    text = str(value or "")
+    low = text.lower()
+    blocked = (
+        "您已被阻止" in text
+        or "you've been blocked" in low
+        or "you have been blocked" in low
+    )
+    challenge_failed = (
+        "无法加载安全挑战" in text
+        or "unable to load security challenge" in low
+        or "unable to load the security challenge" in low
+        or "couldn't load the security challenge" in low
+        or "could not load the security challenge" in low
+    )
+    return blocked and challenge_failed
+
+
+def _paypal_security_challenge_blocked_page(page) -> bool:
+    """Detect PayPal's blocked security challenge in the main page or DDC iframe."""
+    texts: list[str] = []
+    try:
+        texts.append(page.inner_text("body", timeout=1000))
+    except Exception:
+        try:
+            texts.append(page.content())
+        except Exception:
+            pass
+    for frame in getattr(page, "frames", []) or []:
+        frame_url = str(getattr(frame, "url", "") or "")
+        page_url = str(getattr(page, "url", "") or "")
+        if frame_url == page_url:
+            continue
+        if not ("ddc" in frame_url or "captcha" in frame_url or "datadome" in frame_url):
+            continue
+        try:
+            texts.append(frame.inner_text("body", timeout=1000))
+        except Exception:
+            try:
+                texts.append(frame.content())
+            except Exception:
+                pass
+    return any(_is_paypal_security_challenge_blocked_text(text) for text in texts)
 
 
 def _build_proxy_url_from_cfg(proxy_cfg) -> str:
@@ -5362,6 +5514,8 @@ def _normalize_checkout_card_key(key: str) -> str:
         return "expiry"
     if cleaned == "NAME":
         return "name"
+    if cleaned == "EMAIL":
+        return "email"
     if cleaned == "ADDRESS":
         return "address"
     if cleaned == "COUNTRY":
@@ -5404,6 +5558,7 @@ def _checkout_card_from_mapping(source: dict) -> dict:
     return {
         "number": re.sub(r"\D+", "", pick("number", "cardNumber", "card_number", "card no", "cc", "card", "creditCardNumber", "credit_card_number")),
         "name": pick("name", "cardholder", "cardholderName", "card holder"),
+        "email": pick("email", "mail", "emailAddress", "email_address"),
         "address": pick("address", "billingAddress", "address1", "line1", "billingLine1"),
         "cvv": re.sub(r"\D+", "", pick("cvv", "cvc", "cvv/cvc", "cvv2", "cvc2", "securityCode")),
         "expiry": _normalize_checkout_card_expiry(expiry),
@@ -5544,6 +5699,51 @@ _US_STATE_TO_ABBR = {
     "DISTRICT OF COLUMBIA": "DC",
 }
 
+_CHECKOUT_US_BILLING_ADDRESS_FALLBACK_POOL = (
+    {
+        "country": "US",
+        "line1": "101 Mission St",
+        "city": "San Francisco",
+        "state": "CA",
+        "postal_code": "94105",
+    },
+    {
+        "country": "US",
+        "line1": "350 5th Ave",
+        "city": "New York",
+        "state": "NY",
+        "postal_code": "10118",
+    },
+    {
+        "country": "US",
+        "line1": "1100 Congress Ave",
+        "city": "Austin",
+        "state": "TX",
+        "postal_code": "78701",
+    },
+    {
+        "country": "US",
+        "line1": "1600 Pennsylvania Ave NW",
+        "city": "Washington",
+        "state": "DC",
+        "postal_code": "20500",
+    },
+    {
+        "country": "US",
+        "line1": "200 S Biscayne Blvd",
+        "city": "Miami",
+        "state": "FL",
+        "postal_code": "33131",
+    },
+    {
+        "country": "US",
+        "line1": "600 4th Ave",
+        "city": "Seattle",
+        "state": "WA",
+        "postal_code": "98104",
+    },
+)
+
 
 def _normalize_checkout_state(value: str, country: str = "US") -> str:
     """Normalize full US state names to Stripe's two-letter values when possible."""
@@ -5559,17 +5759,11 @@ def _normalize_checkout_state(value: str, country: str = "US") -> str:
     return text
 
 
-def _checkout_billing_address_for_browser(browser_cfg: dict) -> dict:
-    """Return a stable US billing address for hosted checkout's manual address fields."""
-    default = {
-        "country": "US",
-        "line1": "101 Mission St",
-        "city": "San Francisco",
-        "state": "CA",
-        "postal_code": "94105",
-    }
-    raw = (browser_cfg or {}).get("checkout_billing_address")
-    source = raw if isinstance(raw, dict) else {}
+def _normalize_checkout_billing_address_source(source: dict, fallback: dict, browser_cfg: dict | None = None) -> dict:
+    """Normalize one billing address source into the fields PayPal/Stripe expect."""
+    source = source if isinstance(source, dict) else {}
+    fallback = fallback if isinstance(fallback, dict) else _CHECKOUT_US_BILLING_ADDRESS_FALLBACK_POOL[0]
+    browser_cfg = browser_cfg if isinstance(browser_cfg, dict) else {}
 
     def pick(*names: str) -> str:
         for name in names:
@@ -5577,12 +5771,12 @@ def _checkout_billing_address_for_browser(browser_cfg: dict) -> dict:
             if value not in (None, ""):
                 return str(value).strip()
         for name in names:
-            value = (browser_cfg or {}).get(f"checkout_billing_{name}")
+            value = browser_cfg.get(f"checkout_billing_{name}")
             if value not in (None, ""):
                 return str(value).strip()
         return ""
 
-    country = (pick("country") or default["country"]).upper()
+    country = (pick("country") or fallback.get("country") or "US").upper()
     postal = pick("postal_code", "postal", "zip", "zipcode")
     postal_digits = re.sub(r"\D+", "", postal)
     if country == "US" and len(postal_digits) >= 5:
@@ -5590,12 +5784,47 @@ def _checkout_billing_address_for_browser(browser_cfg: dict) -> dict:
 
     address = {
         "country": country,
-        "line1": pick("line1", "address", "street", "address1") or default["line1"],
-        "city": pick("city", "locality") or default["city"],
-        "state": _normalize_checkout_state(pick("state", "province", "region") or default["state"], country),
-        "postal_code": postal or default["postal_code"],
+        "line1": pick("line1", "address", "street", "address1") or fallback.get("line1") or "101 Mission St",
+        "city": pick("city", "locality") or fallback.get("city") or "San Francisco",
+        "state": _normalize_checkout_state(pick("state", "province", "region") or fallback.get("state") or "CA", country),
+        "postal_code": postal or fallback.get("postal_code") or "94105",
     }
     return address
+
+
+def _checkout_billing_address_for_browser(browser_cfg: dict) -> dict:
+    """Return the primary billing address for hosted checkout's manual address fields."""
+    raw = (browser_cfg or {}).get("checkout_billing_address")
+    source = raw if isinstance(raw, dict) else {}
+    return _normalize_checkout_billing_address_source(
+        source,
+        _CHECKOUT_US_BILLING_ADDRESS_FALLBACK_POOL[0],
+        browser_cfg,
+    )
+
+
+def _checkout_billing_address_pool_for_browser(browser_cfg: dict) -> list[dict]:
+    """Return the primary address followed by coherent US fallbacks for PayPal retries."""
+    entries = [_checkout_billing_address_for_browser(browser_cfg), *_CHECKOUT_US_BILLING_ADDRESS_FALLBACK_POOL]
+    pool: list[dict] = []
+    seen: set[tuple[str, str, str, str, str]] = set()
+    for entry in entries:
+        address = _normalize_checkout_billing_address_source(
+            entry,
+            _CHECKOUT_US_BILLING_ADDRESS_FALLBACK_POOL[0],
+        )
+        key = (
+            address["country"].upper(),
+            address["line1"].strip().lower(),
+            address["city"].strip().lower(),
+            address["state"].strip().upper(),
+            address["postal_code"].strip().upper(),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        pool.append(address)
+    return pool
 
 
 def _checkout_card_pool_state_path() -> str:
@@ -5865,18 +6094,28 @@ def _checkout_userscript_runtime_config(cfg: dict, advance_pool: bool = False) -
             # Tie usage counters to the real fallback source when the browser textarea is empty.
             card_text = json.dumps((cfg or {}).get("cards") or [], sort_keys=True, ensure_ascii=False)
     cards, card_index = _checkout_runtime_cards_for_browser(browser_cfg, cards, card_text, advance_pool)
+    card = cards[card_index % len(cards)] if cards else {}
+    contact_email = str(card.get("email") or "").strip() if isinstance(card, dict) else ""
+    if not contact_email:
+        email_user = "".join(
+            random.choices(string.ascii_lowercase + string.digits, k=random.randint(8, 12))
+        )
+        contact_email = f"{email_user}@{random.choice(['gmail.com', 'yahoo.com', 'outlook.com', 'hotmail.com', 'icloud.com', 'protonmail.com'])}"
     connect_hosts = []
     for entry in sms_pool:
         host = urllib.parse.urlparse(str(entry.get("url") or "")).hostname
         if host:
             connect_hosts.append(host.lower())
     sms_index = _checkout_next_pool_index("sms", len(sms_pool)) if advance_pool and sms_pool else 0
+    billing_address = _checkout_billing_address_for_browser(browser_cfg)
     return {
         "sms_pool": sms_pool,
         "sms_index": sms_index,
         "cards": cards,
         "card_index": card_index,
-        "billing_address": _checkout_billing_address_for_browser(browser_cfg),
+        "contact_email": contact_email,
+        "billing_address": billing_address,
+        "billing_address_pool": _checkout_billing_address_pool_for_browser(browser_cfg),
         "connect_hosts": sorted(set(connect_hosts)),
     }
 
@@ -6010,7 +6249,12 @@ def _adapt_checkout_userscript_runtime_values(script_body: str, runtime_config: 
         last_name = " ".join(parts[1:]) if len(parts) > 1 else parts[0]
         adapted = re.sub(r"fill\('firstName',\s*['\"][^'\"]*['\"]\);", f"fill('firstName', {_js_literal(first_name)});", adapted)
         adapted = re.sub(r"fill\('lastName',\s*['\"][^'\"]*['\"]\);", f"fill('lastName', {_js_literal(last_name)});", adapted)
-    address = str(card.get("address") or "").strip() if isinstance(card, dict) else ""
+    billing_address = runtime_config.get("billing_address") if isinstance(runtime_config.get("billing_address"), dict) else {}
+    address = str(
+        billing_address.get("line1")
+        or (card.get("address") if isinstance(card, dict) else "")
+        or ""
+    ).strip()
     if address:
         adapted = re.sub(r"fill\('billingLine1',\s*addr\.street\);", f"fill('billingLine1', {_js_literal(address)});", adapted)
     return adapted
@@ -6172,6 +6416,13 @@ __CHECKOUT_DOCUMENT_GUARD__
       ? CSS.escape(value)
       : String(value).replace(/["\\\\]/g, '\\\\$&');
     const label = el.id ? document.querySelector(`label[for="${cssEscape(el.id)}"]`) : null;
+    const labelledBy = el.getAttribute && el.getAttribute('aria-labelledby')
+      ? String(el.getAttribute('aria-labelledby')).split(/\\s+/)
+        .map((id) => document.getElementById(id))
+        .filter(Boolean)
+        .map((node) => node.textContent)
+        .join(' ')
+      : '';
     return [
       el.id,
       el.name,
@@ -6179,6 +6430,7 @@ __CHECKOUT_DOCUMENT_GUARD__
       el.placeholder,
       el.getAttribute && el.getAttribute('aria-label'),
       el.getAttribute && el.getAttribute('data-testid'),
+      labelledBy,
       label && label.textContent,
       visibleText(el)
     ].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();
@@ -6519,10 +6771,8 @@ __CHECKOUT_DOCUMENT_GUARD__
       /address-level1/i
     ]);
   };
-  const hostedBillingAddress = () => {
-    const raw = checkoutConfig && checkoutConfig.billing_address && typeof checkoutConfig.billing_address === 'object'
-      ? checkoutConfig.billing_address
-      : {};
+  const normalizeHostedBillingAddress = (raw = {}) => {
+    raw = raw && typeof raw === 'object' ? raw : {};
     return {
       country: String(raw.country || 'US'),
       line1: String(raw.line1 || '101 Mission St'),
@@ -6530,6 +6780,89 @@ __CHECKOUT_DOCUMENT_GUARD__
       state: String(raw.state || 'CA'),
       postal_code: String(raw.postal_code || raw.zip || '94105').replace(/[^0-9A-Za-z-]/g, '').slice(0, 10)
     };
+  };
+  const hostedBillingAddressPool = () => {
+    const pool = checkoutConfig && Array.isArray(checkoutConfig.billing_address_pool)
+      ? checkoutConfig.billing_address_pool
+      : [];
+    const single = checkoutConfig && checkoutConfig.billing_address && typeof checkoutConfig.billing_address === 'object'
+      ? [checkoutConfig.billing_address]
+      : [];
+    const source = pool.length ? pool : single;
+    return (source.length ? source : [{}]).map((entry) => normalizeHostedBillingAddress(entry));
+  };
+  const hostedBillingAddress = () => {
+    const pool = hostedBillingAddressPool();
+    const index = Number.isFinite(Number(window.__ccpayHostedBillingAddressIndex))
+      ? Number(window.__ccpayHostedBillingAddressIndex)
+      : 0;
+    return pool[((index % pool.length) + pool.length) % pool.length];
+  };
+  const advanceHostedBillingAddress = (reason = 'paypal-address-rejected') => {
+    const pool = hostedBillingAddressPool();
+    const current = Number.isFinite(Number(window.__ccpayHostedBillingAddressIndex))
+      ? Number(window.__ccpayHostedBillingAddressIndex)
+      : 0;
+    if (pool.length > 1) {
+      window.__ccpayHostedBillingAddressIndex = current + 1;
+    }
+    const addr = hostedBillingAddress();
+    console.info('[ccpay userscript] paypal billing address rotated reason=' + reason + ' state=' + addr.state + ' zip=' + addr.postal_code.slice(0, 5));
+    return addr;
+  };
+  const hostedContactEmail = () => {
+    return String(checkoutConfig && checkoutConfig.contact_email || '').trim();
+  };
+  const payPalAddressRejected = () => {
+    if (!isPayPalTopFrame() || !window.__ccpayIsPaypalCheckoutPage()) {
+      return false;
+    }
+    const keyedError = document.querySelector('[data-error-key="pageLevelError.invalidAddress"], [data-error-key*="invalidAddress"]');
+    if (keyedError && isVisible(keyedError)) {
+      return true;
+    }
+    const pageError = Array.from(document.querySelectorAll('[data-testid="page-level-error-message"], [role="alert"], p, div'))
+      .find((el) => isVisible(el) && /Check\\s+the\\s+address\\s+you\\s+entered\\s+and\\s+try\\s+again\\.?/i.test(visibleText(el)));
+    if (pageError) {
+      return true;
+    }
+    const text = bodyText().replace(/\\s+/g, ' ');
+    return /Check\\s+the\\s+address\\s+you\\s+entered\\s+and\\s+try\\s+again\\.?/i.test(text);
+  };
+  // PayPal custom state dropdowns often render full names while config stores US state codes.
+  const paypalUsStateNames = {
+    AL: 'Alabama', AK: 'Alaska', AZ: 'Arizona', AR: 'Arkansas', CA: 'California',
+    CO: 'Colorado', CT: 'Connecticut', DE: 'Delaware', DC: 'District of Columbia',
+    FL: 'Florida', GA: 'Georgia', HI: 'Hawaii', ID: 'Idaho', IL: 'Illinois',
+    IN: 'Indiana', IA: 'Iowa', KS: 'Kansas', KY: 'Kentucky', LA: 'Louisiana',
+    ME: 'Maine', MD: 'Maryland', MA: 'Massachusetts', MI: 'Michigan', MN: 'Minnesota',
+    MS: 'Mississippi', MO: 'Missouri', MT: 'Montana', NE: 'Nebraska', NV: 'Nevada',
+    NH: 'New Hampshire', NJ: 'New Jersey', NM: 'New Mexico', NY: 'New York',
+    NC: 'North Carolina', ND: 'North Dakota', OH: 'Ohio', OK: 'Oklahoma',
+    OR: 'Oregon', PA: 'Pennsylvania', RI: 'Rhode Island', SC: 'South Carolina',
+    SD: 'South Dakota', TN: 'Tennessee', TX: 'Texas', UT: 'Utah', VT: 'Vermont',
+    VA: 'Virginia', WA: 'Washington', WV: 'West Virginia', WI: 'Wisconsin',
+    WY: 'Wyoming'
+  };
+  const paypalStateWantedValues = (addr) => {
+    // Try both the configured code and the visible full state name.
+    const code = String(addr && addr.state || '').trim().toUpperCase();
+    const name = paypalUsStateNames[code] || String(addr && addr.state || '').trim();
+    return [code, name].filter(Boolean).filter((value, index, values) => values.indexOf(value) === index);
+  };
+  const paypalStateTextMatches = (rawText, wantedValues) => {
+    // Short state codes must match exactly so unrelated text containing those letters is ignored.
+    const text = String(rawText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+    if (!text) {
+      return false;
+    }
+    return wantedValues.some((wanted) => {
+      const value = String(wanted || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      if (!value) {
+        return false;
+      }
+      return value.length <= 3 ? text === value : (text === value || text.includes(value));
+    });
   };
   const hostedBillingHasZipError = () => {
     return isHostedCheckoutTopFrame() && /Invalid ZIP code|Invalid postal code/i.test(bodyText());
@@ -6605,6 +6938,35 @@ __CHECKOUT_DOCUMENT_GUARD__
     console.info('[ccpay userscript] hosted billing address filled reason=' + reason + ' zip=' + desiredZip);
     return true;
   };
+  const fillHostedContactEmail = (reason = 'hosted-contact', force = false) => {
+    if (!isHostedCheckoutTopFrame()) {
+      return false;
+    }
+    const email = hostedContactEmail();
+    if (!email) {
+      return false;
+    }
+    const field = document.getElementById('email') ||
+      findControlMatching('input[type="email"], input[name="email"], input[inputmode="email"], input[autocomplete="email"], input', [
+        /^email$/i,
+        /contact information/i,
+        /email@example\\.com/i,
+        /required-email-fieldset/i
+      ]);
+    if (!field) {
+      return false;
+    }
+    const current = String(field.value || '').trim();
+    if (!force && current.toLowerCase() === email.toLowerCase()) {
+      return false;
+    }
+    const filled = setFieldValue(field, email);
+    if (filled) {
+      window.__ccpayHostedContactEmailFilledAt = Date.now();
+      console.info('[ccpay userscript] hosted contact email filled reason=' + reason + ' email=' + email.slice(0, 80));
+    }
+    return filled;
+  };
 	  const preparePayPalCompatibility = () => {
 	    if (!isPayPalTopFrame()) {
 	      return;
@@ -6675,11 +7037,11 @@ __CHECKOUT_DOCUMENT_GUARD__
     }
     return [parts[0], parts.slice(1).join(' ')];
   };
-  const fillPayPalFromCheckoutConfig = (reason = 'compat') => {
+  const fillPayPalFromCheckoutConfig = (reason = 'compat', force = false) => {
     if (!isPayPalTopFrame()) {
       return false;
     }
-    if (window.__ccpayCheckoutConfigFillDoneAt) {
+    if (!force && window.__ccpayCheckoutConfigFillDoneAt) {
       return false;
     }
     let filled = false;
@@ -6727,6 +7089,7 @@ __CHECKOUT_DOCUMENT_GUARD__
       }
       filled = setFieldValue(firstField, firstName) || filled;
       filled = setFieldValue(lastField, lastName) || filled;
+      const billingAddr = hostedBillingAddress();
       const addressField = findFieldByLegacyIdOrPatterns('billingLine1', 'input, textarea', [
         /billing.*line\\s*1/i,
         /address\\s*line\\s*1/i,
@@ -6734,11 +7097,45 @@ __CHECKOUT_DOCUMENT_GUARD__
         /address-line1/i,
         /line1/i
       ]);
-      filled = setFieldValue(addressField, card.address || '') || filled;
+      if (force && addressField) {
+        setFieldValue(addressField, '');
+      }
+      filled = setFieldValue(addressField, billingAddr.line1 || '') || filled;
+      const cityField = findFieldByLegacyIdOrPatterns('billingCity', 'input', [
+        /billing.*city/i,
+        /\\bcity\\b/i,
+        /locality/i,
+        /address-level2/i
+      ]);
+      const postalField = findFieldByLegacyIdOrPatterns('billingPostalCode', 'input', [
+        /postal/i,
+        /zip/i,
+        /postal-code/i
+      ]);
+      const stateField = findFieldByLegacyIdOrPatterns('billingState', 'select, input', [
+        /\\bstate\\b/i,
+        /province/i,
+        /administrative/i,
+        /address-level1/i
+      ]);
+      if (force && cityField) {
+        setFieldValue(cityField, '');
+      }
+      if (force && postalField) {
+        setFieldValue(postalField, '');
+      }
+      filled = setFieldValue(cityField, billingAddr.city || '') || filled;
+      filled = setFieldValue(postalField, billingAddr.postal_code || '') || filled;
+      if (stateField) {
+        if (force && !(stateField instanceof HTMLSelectElement)) {
+          setFieldValue(stateField, '');
+        }
+        filled = setSelectByTextOrValue(stateField, billingAddr.state) || filled;
+      }
     }
     if (filled) {
       window.__ccpayCheckoutConfigFillAt = Date.now();
-      window.__ccpayCheckoutConfigFillDoneAt = window.__ccpayCheckoutConfigFillDoneAt || Date.now();
+      window.__ccpayCheckoutConfigFillDoneAt = force ? 0 : (window.__ccpayCheckoutConfigFillDoneAt || Date.now());
       console.info('[ccpay userscript] checkout config filled once reason=' + reason);
     }
     return filled;
@@ -6751,6 +7148,24 @@ __CHECKOUT_DOCUMENT_GUARD__
       const bx = Number((b.name || b.id || '').match(/(\\d+)/)?.[1] || 0);
       return ax - bx;
     }).slice(0, 6);
+  };
+  const checkoutSmsHasCompleteCode = () => /^\\d{6}$/.test(currentCheckoutSmsCode());
+  const checkoutSmsNeedsTimedResend = () => {
+    if (!isPayPalTopFrame() || window.__ccpayCheckoutSmsResendBusy || window.__ccpayCheckoutSmsTimedResendDoneAt) {
+      return false;
+    }
+    const inputs = checkoutSmsCodeInputs();
+    if (inputs.length !== 6) {
+      window.__ccpayCheckoutSmsOtpSeenAt = 0;
+      return false;
+    }
+    if (checkoutSmsHasCompleteCode()) {
+      return false;
+    }
+    // When the OTP modal stays empty for a minute, assume the SMS provider missed it and request a new code.
+    const now = Date.now();
+    window.__ccpayCheckoutSmsOtpSeenAt = window.__ccpayCheckoutSmsOtpSeenAt || now;
+    return now - window.__ccpayCheckoutSmsOtpSeenAt >= 60000;
   };
   const checkoutSmsIgnoredCodes = () => {
     window.__ccpayCheckoutSmsIgnoredCodes = window.__ccpayCheckoutSmsIgnoredCodes || [];
@@ -6846,10 +7261,16 @@ __CHECKOUT_DOCUMENT_GUARD__
     }
   };
   const payPalOtpRejected = () => {
-    return isPayPalTopFrame() && /Check the code and try again\\.?/i.test(bodyText());
+    if (!isPayPalTopFrame()) {
+      return false;
+    }
+    const text = bodyText();
+    // PayPal can reject the current OTP either as a bad code or by asking for a fresh code.
+    return /Check the code and try again\\.?/i.test(text) ||
+      (/Sorry,\\s*something went wrong/i.test(text) && /Get a new code/i.test(text));
   };
-  const clickPayPalOtpResend = (reason = 'otp-rejected') => {
-    if (!isPayPalTopFrame() || !payPalOtpRejected() || window.__ccpayCheckoutSmsResendBusy) {
+  const clickPayPalOtpResend = (reason = 'otp-rejected', force = false) => {
+    if (!isPayPalTopFrame() || (!force && !payPalOtpRejected()) || window.__ccpayCheckoutSmsResendBusy) {
       return false;
     }
     const now = Date.now();
@@ -6870,13 +7291,169 @@ __CHECKOUT_DOCUMENT_GUARD__
     window.__ccpayCheckoutSmsFilledAt = 0;
     window.__ccpayCheckoutSmsResendBusy = true;
     window.__ccpayCheckoutSmsLastResendAt = now;
-    console.info('[ccpay userscript] checkout sms rejected; clicking resend reason=' + reason + ' rejected=' + rejectedCode);
+    window.__ccpayCheckoutSmsOtpSeenAt = now;
+    window.__ccpayCheckoutSmsTimedResendDoneAt = force && reason === 'otp-wait-timeout' ? now : window.__ccpayCheckoutSmsTimedResendDoneAt;
+    console.info('[ccpay userscript] checkout sms resend clicked reason=' + reason + ' rejected=' + rejectedCode);
     button.click();
     setTimeout(() => {
       window.__ccpayCheckoutSmsResendBusy = false;
       window.__ccpayCheckoutSmsFilledAt = 0;
       fillCheckoutSmsCode('resend-after-rejected', true);
     }, 5000);
+    return true;
+  };
+  const clickPayPalOtpTimedResend = (reason = 'otp-wait-timeout') => {
+    if (!checkoutSmsNeedsTimedResend()) {
+      return false;
+    }
+    console.info('[ccpay userscript] checkout sms wait timed out; clicking resend reason=' + reason);
+    return clickPayPalOtpResend('otp-wait-timeout', true);
+  };
+  const findPayPalStateNativeField = () => {
+    return document.getElementById('billingState') ||
+      findControlMatching('select, input', [/\\bstate\\b/i, /province/i, /administrative/i, /address-level1/i]);
+  };
+  const findPayPalCustomStateControl = () => {
+    return Array.from(document.querySelectorAll('button, [role="combobox"], [aria-haspopup="listbox"], [aria-expanded]'))
+      .find((el) => {
+        if (!isVisible(el)) {
+          return false;
+        }
+        const text = [controlText(el), nearbyText(el), visibleText(el.parentElement)].join(' ');
+        return /(\\bstate\\b|province|administrative|address-level1)/i.test(text) &&
+          !/(country|region|phone|card|expiration|expiry|month|year|paypal)/i.test(text);
+      }) || null;
+  };
+  const retryPayPalRejectedAddress = (reason = 'paypal-address-rejected') => {
+    if (!payPalAddressRejected()) {
+      return false;
+    }
+    const now = Date.now();
+    if (window.__ccpayPaypalAddressRetryAt && now - window.__ccpayPaypalAddressRetryAt <= 2500) {
+      return true;
+    }
+    window.__ccpayPaypalAddressRetryAt = now;
+    // PayPal leaves the rejected city/state/ZIP in red fields; rotate to a coherent US fallback and clear before refill.
+    advanceHostedBillingAddress(reason);
+    if (fillPayPalFromCheckoutConfig(reason, true)) {
+      console.info('[ccpay userscript] paypal address retry prepared reason=' + reason);
+      setTimeout(() => clickPayPalCheckoutSubmit(reason + '-resubmit'), 450);
+      return true;
+    }
+    console.info('[ccpay userscript] paypal address retry pending fields reason=' + reason);
+    return true;
+  };
+  const clickPayPalCheckoutSubmit = (reason = 'paypal-checkout-submit') => {
+    if (!isPayPalTopFrame() || !window.__ccpayIsPaypalCheckoutPage()) {
+      return false;
+    }
+    if (retryPayPalRejectedAddress(reason)) {
+      return false;
+    }
+    const now = Date.now();
+    if (window.__ccpayPaypalCheckoutSubmitClickedAt && now - window.__ccpayPaypalCheckoutSubmitClickedAt < 2500) {
+      return true;
+    }
+    const candidates = [
+      document.querySelector('[data-testid="submit-button"]'),
+      document.querySelector('[data-testid="create-account-button"]'),
+      document.querySelector('button[type="submit"]'),
+      ...Array.from(document.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"]'))
+    ].filter((el, index, items) => el && items.indexOf(el) === index);
+    const buttons = candidates.filter((el) => {
+      if (!isVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') {
+        return false;
+      }
+      const text = visibleText(el);
+      const meta = [text, el.id, el.name, el.getAttribute && el.getAttribute('data-testid')].filter(Boolean).join(' ');
+      if (/resend|edit|cancel|back|paypal|country|region|state/i.test(meta)) {
+        return false;
+      }
+      return /agree\\s*(?:&|and)\\s*create|create\\s+(?:an\\s+)?account|continue|next|submit|pay\\s*now|complete/i.test(meta);
+    });
+    const button = buttons[buttons.length - 1];
+    if (!button) {
+      return false;
+    }
+    try {
+      button.scrollIntoView({ block: 'center', inline: 'center' });
+    } catch (err) {}
+    window.__ccpayPaypalCheckoutSubmitClickedAt = now;
+    console.info('[ccpay userscript] paypal checkout submit clicked reason=' + reason + ' text=' + visibleText(button).slice(0, 120));
+    try {
+      for (const eventName of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+        button.dispatchEvent(new MouseEvent(eventName, { bubbles: true, cancelable: true, view: window }));
+      }
+    } catch (err) {}
+    button.click();
+    return true;
+  };
+  const fixPayPalRequiredState = (reason = 'paypal-state') => {
+    if (!isPayPalTopFrame() || !window.__ccpayIsPaypalCheckoutPage()) {
+      return false;
+    }
+    const pageText = bodyText();
+    if (!/This is required|state\\s+is\\s+required|required\\s+state|select\\s+(?:a\\s+)?state/i.test(pageText)) {
+      return false;
+    }
+    const addr = hostedBillingAddress();
+    const wantedValues = paypalStateWantedValues(addr);
+    if (!wantedValues.length) {
+      return false;
+    }
+    const nativeField = findPayPalStateNativeField();
+    if (nativeField) {
+      const selected = wantedValues.some((value) => setSelectByTextOrValue(nativeField, value));
+      if (!selected) {
+        return false;
+      }
+      fireFieldEvents(nativeField);
+      window.__ccpayPaypalStateFixedAt = Date.now();
+      console.info('[ccpay userscript] paypal state selected reason=' + reason + ' value=' + addr.state);
+      setTimeout(() => clickPayPalCheckoutSubmit(reason + '-state-selected'), 300);
+      return true;
+    }
+    const now = Date.now();
+    if (window.__ccpayPaypalStateFixBusy || (window.__ccpayPaypalStateFixClickedAt && now - window.__ccpayPaypalStateFixClickedAt < 1600)) {
+      return false;
+    }
+    const control = findPayPalCustomStateControl();
+    if (!control) {
+      return false;
+    }
+    const currentText = [controlText(control), visibleText(control)].join(' ');
+    if (paypalStateTextMatches(currentText, wantedValues)) {
+      console.info('[ccpay userscript] paypal state already selected reason=' + reason + ' value=' + addr.state);
+      return clickPayPalCheckoutSubmit(reason + '-state-present');
+    }
+    // PayPal's custom combobox renders the option list after the click, so select it on the next tick.
+    window.__ccpayPaypalStateFixBusy = true;
+    window.__ccpayPaypalStateFixClickedAt = now;
+    try {
+      control.scrollIntoView({ block: 'center', inline: 'center' });
+    } catch (err) {}
+    control.click();
+    setTimeout(() => {
+      const option = Array.from(document.querySelectorAll('[role="option"], [data-value], li, button'))
+        .find((el) => {
+          if (!isVisible(el)) {
+            return false;
+          }
+          const text = [
+            visibleText(el),
+            el.getAttribute && el.getAttribute('data-value'),
+            el.getAttribute && el.getAttribute('aria-label')
+          ].filter(Boolean).join(' ');
+          return paypalStateTextMatches(text, wantedValues);
+        });
+      if (option) {
+        option.click();
+        window.__ccpayPaypalStateFixedAt = Date.now();
+        console.info('[ccpay userscript] paypal state selected reason=' + reason + ' value=' + addr.state);
+        setTimeout(() => clickPayPalCheckoutSubmit(reason + '-state-selected'), 350);
+      }
+      window.__ccpayPaypalStateFixBusy = false;
+    }, 350);
     return true;
   };
   const clickPayPalCreateAccount = (reason = 'paypal-login') => {
@@ -6991,6 +7568,9 @@ __CHECKOUT_DOCUMENT_GUARD__
     if (window.__ccpayHostedFinalSubmitClickedAt && now - window.__ccpayHostedFinalSubmitClickedAt < 8000) {
       return true;
     }
+    if (fillHostedContactEmail(reason)) {
+      return false;
+    }
     const repairedBilling = fillHostedBillingAddress(reason, hostedBillingHasZipError());
     if (repairedBilling || hostedBillingHasZipError()) {
       return false;
@@ -7042,12 +7622,15 @@ __CHECKOUT_DOCUMENT_GUARD__
     const tick = () => {
       if (isHostedCheckoutTopFrame()) {
         prepareCheckoutCompatibility();
+        fillHostedContactEmail('compat-loop');
         startHostedCheckoutFinalSubmitLoop();
       }
       if (isPayPalTopFrame()) {
         preparePayPalCompatibility();
         fillPayPalFromCheckoutConfig();
-        clickPayPalOtpResend('compat-loop') || fillCheckoutSmsCode('compat-loop');
+        fixPayPalRequiredState('compat-loop');
+        retryPayPalRejectedAddress('compat-loop');
+        clickPayPalOtpTimedResend('compat-loop') || clickPayPalOtpResend('compat-loop') || fillCheckoutSmsCode('compat-loop');
         clickPayPalConsentButton('compat-loop');
       }
       if (Date.now() >= stopAt) {
@@ -7084,6 +7667,7 @@ __CHECKOUT_DOCUMENT_GUARD__
     }
     setNativeCountryToUs() || clickCustomCountryUs();
     prepareLegacyBillingFields();
+    fillHostedContactEmail('hosted-compat');
     fillHostedBillingAddress('hosted-compat', hostedBillingHasZipError());
   };
   const paypalAutomationSignature = () => {
@@ -7121,12 +7705,13 @@ __CHECKOUT_DOCUMENT_GUARD__
       startCompatibilityLoop();
       if (isPayPalTopFrame() && checkoutSmsCodeInputs().length === 6) {
         preparePayPalCompatibility();
-        clickPayPalOtpResend(reason) || fillCheckoutSmsCode(reason);
+        clickPayPalOtpTimedResend(reason) || clickPayPalOtpResend(reason) || fillCheckoutSmsCode(reason);
         console.info('[ccpay userscript] skip uploaded script on paypal otp reason=' + reason);
         return;
       }
       const payPalStage = paypalStageKey();
       if (payPalStage) {
+        retryPayPalRejectedAddress(reason);
         window.__ccpayPaypalUploadedRunKeys = window.__ccpayPaypalUploadedRunKeys || {};
         if (window.__ccpayPaypalUploadedRunKeys[payPalStage]) {
           console.info('[ccpay userscript] uploaded script already ran for paypal stage=' + payPalStage + ' reason=' + reason);
@@ -7137,7 +7722,8 @@ __CHECKOUT_DOCUMENT_GUARD__
       if (isPayPalTopFrame()) {
         preparePayPalCompatibility();
         fillPayPalFromCheckoutConfig();
-        clickPayPalOtpResend(reason) || fillCheckoutSmsCode(reason);
+        fixPayPalRequiredState(reason);
+        clickPayPalOtpTimedResend(reason) || clickPayPalOtpResend(reason) || fillCheckoutSmsCode(reason);
         clickPayPalConsentButton(reason);
         window.__ccpayLastPaypalAutomationSignature = paypalAutomationSignature();
         console.info('[ccpay userscript] paypal run reason=' + reason + ' ' + frameDetails());
@@ -7150,7 +7736,9 @@ __USER_SCRIPT__
         setTimeout(() => fillPayPalFromCheckoutConfig('post-uploaded-delayed'), 2500);
         setTimeout(() => fillPayPalFromCheckoutConfig('post-uploaded-delayed'), 4500);
         setTimeout(() => fillPayPalFromCheckoutConfig('post-uploaded-delayed'), 6500);
-        clickPayPalOtpResend('post-uploaded-delayed') || fillCheckoutSmsCode('post-uploaded-delayed');
+        setTimeout(() => fixPayPalRequiredState('post-uploaded-delayed'), 900);
+        setTimeout(() => fixPayPalRequiredState('post-uploaded-delayed'), 3000);
+        clickPayPalOtpTimedResend('post-uploaded-delayed') || clickPayPalOtpResend('post-uploaded-delayed') || fillCheckoutSmsCode('post-uploaded-delayed');
         setTimeout(() => clickPayPalConsentButton('post-uploaded-delayed'), 1200);
       }
     } catch (err) {
@@ -7348,8 +7936,33 @@ def _checkout_page_runtime_state(page) -> dict:
   const lowerText = normalizedText.toLowerCase();
   const paypalTerminalError = location.host.includes('paypal.com') && (
     lowerText.includes('sorry, something went wrong. please try again') ||
-    (lowerText.includes('something went wrong') && lowerText.includes('please try again') && lowerText.includes('return to merchant'))
+    (lowerText.includes('something went wrong') && lowerText.includes('please try again') && lowerText.includes('return to merchant')) ||
+    (text.includes('遇到了一些问题') && (text.includes('请稍后重试') || text.includes('请重试')))
   );
+  const paypalSecurityChallengeBlocked = location.host.includes('paypal.com') && (
+    (lowerText.includes('您已被阻止') || lowerText.includes("you've been blocked") || lowerText.includes('you have been blocked')) &&
+    (
+      lowerText.includes('无法加载安全挑战') ||
+      lowerText.includes('unable to load security challenge') ||
+      lowerText.includes('unable to load the security challenge') ||
+      lowerText.includes("couldn't load the security challenge") ||
+      lowerText.includes('could not load the security challenge')
+    )
+  );
+  const hasPayPalOption = Array.from(document.querySelectorAll('button, [role="button"], label, [data-testid]'))
+    .some((el) => {
+      if (!isVisible(el)) {
+        return false;
+      }
+      const text = visibleText(el);
+      const testId = el.getAttribute && el.getAttribute('data-testid') || '';
+      return /paypal-accordion-item-button/i.test(testId) || /Pay\\s*with\\s*PayPal|\\bPayPal\\b/i.test(text);
+    });
+  const hostedPayPalOptionMissing = (location.host.includes('pay.openai.com') || location.host.includes('checkout.stripe.com')) &&
+    lowerText.includes('payment method') &&
+    lowerText.includes('card') &&
+    (lowerText.includes('card information') || lowerText.includes('billing address') || lowerText.includes('cardholder name')) &&
+    !hasPayPalOption;
   const controls = Array.from(document.querySelectorAll('input, select, textarea, button, [role="button"]'))
     .filter(isVisible)
     .slice(0, 16)
@@ -7369,6 +7982,8 @@ def _checkout_page_runtime_state(page) -> dict:
     userScriptRun: Boolean(window.__ccpayUserScriptRunAt),
     paypalWatcher: Boolean(window.__ccpayPaypalRerunWatcherStarted),
     paypalTerminalError,
+    paypalSecurityChallengeBlocked,
+    hostedPayPalOptionMissing,
     paypalTerminalErrorText: paypalTerminalError ? normalizedText.slice(0, 260) : '',
     bodyTextLength: text.length,
     bodySnippet: normalizedText.slice(0, 220),
@@ -7395,6 +8010,8 @@ def _checkout_runtime_state_signature(state: dict) -> str:
         "run=1" if state.get("userScriptRun") else "run=0",
         "watch=1" if state.get("paypalWatcher") else "watch=0",
         "paypal_error=1" if state.get("paypalTerminalError") else "paypal_error=0",
+        "paypal_blocked=1" if state.get("paypalSecurityChallengeBlocked") else "paypal_blocked=0",
+        "hosted_paypal_missing=1" if state.get("hostedPayPalOptionMissing") else "hosted_paypal_missing=0",
         str(state.get("bodyTextLength") or 0),
         str(state.get("controls") or "")[:220],
     ])
@@ -7415,9 +8032,15 @@ def _checkout_paypal_terminal_error(state: dict) -> str:
     ]).lower()
     if not (state.get("isPaypal") or "paypal.com" in url):
         return ""
+    if state.get("paypalSecurityChallengeBlocked"):
+        return "security_challenge_blocked"
     if "sorry, something went wrong" in text:
         return "something_went_wrong"
+    if _is_paypal_security_challenge_blocked_text(text):
+        return "security_challenge_blocked"
     if "something went wrong" in text and "please try again" in text and "return to merchant" in text:
+        return "something_went_wrong"
+    if "遇到了一些问题" in text and ("请稍后重试" in text or "请重试" in text):
         return "something_went_wrong"
     return ""
 
@@ -7428,6 +8051,14 @@ def _checkout_terminal_error_confirm_seconds() -> float:
         return max(0.0, float(os.getenv("PAYPAL_CHECKOUT_TERMINAL_ERROR_CONFIRM_SECONDS", "8") or 8))
     except Exception:
         return 8.0
+
+
+def _checkout_missing_paypal_confirm_seconds() -> float:
+    """Wait for hosted checkout payment methods to settle before treating PayPal as absent."""
+    try:
+        return max(1.0, float(os.getenv("PAYPAL_CHECKOUT_MISSING_PAYPAL_CONFIRM_SECONDS", "20") or 20))
+    except Exception:
+        return 20.0
 
 
 def _close_checkout_context(ctx) -> None:
@@ -7770,6 +8401,7 @@ def _wait_for_camoufox_close(ctx, userscript_bundle: dict | None = None) -> dict
     """Block until the visible Camoufox window closes or checkout redirects back to ChatGPT."""
     seen_states: dict[int, str] = {}
     terminal_error_seen: dict[int, tuple[str, float]] = {}
+    missing_paypal_seen: dict[int, float] = {}
     seen_page_count: int | None = None
     while True:
         try:
@@ -7806,7 +8438,7 @@ def _wait_for_camoufox_close(ctx, userscript_bundle: dict | None = None) -> dict
                 if first_reason != terminal_error:
                     first_reason, first_seen = terminal_error, now
                 terminal_error_seen[page_id] = (first_reason, first_seen)
-                confirm_seconds = _checkout_terminal_error_confirm_seconds()
+                confirm_seconds = 0.0 if terminal_error == "security_challenge_blocked" else _checkout_terminal_error_confirm_seconds()
                 elapsed = now - first_seen
                 if elapsed < confirm_seconds:
                     _log(
@@ -7816,17 +8448,56 @@ def _wait_for_camoufox_close(ctx, userscript_bundle: dict | None = None) -> dict
                     )
                     continue
                 _safe_screenshot(page, "/tmp/paypal_checkout_terminal_error.png")
+                if terminal_error == "security_challenge_blocked":
+                    _log(
+                        "      [Browser] PayPal 安全挑战阻断页，关闭浏览器并请求重开当前 checkout: "
+                        f"url={state_url[:260]} text={str(state.get('bodySnippet') or '')[:220]}"
+                    )
+                    _close_checkout_context(ctx)
+                    return {
+                        "state": "checkout_restart_requested",
+                        "reason": terminal_error,
+                        "url": state_url,
+                    }
                 _log(
-                    "      [Browser] PayPal checkout 错误页，关闭浏览器并标记失败: "
+                    "      [Browser] PayPal checkout 错误页（something went wrong），关闭浏览器并请求重开: "
                     f"reason={terminal_error} url={state_url[:260]} "
                     f"text={str(state.get('paypalTerminalErrorText') or state.get('bodySnippet') or '')[:220]}"
                 )
                 _close_checkout_context(ctx)
-                raise RuntimeError(f"PayPal checkout 错误页: {terminal_error}")
+                return {
+                    "state": "checkout_restart_requested",
+                    "reason": terminal_error,
+                    "url": state_url,
+                }
             terminal_error_seen.pop(page_id, None)
             if state.get("isChatgpt") or "://chatgpt.com" in state_url:
                 _log(f"      [Browser] PayPal checkout 已跳转 ChatGPT，判定支付完成: {state_url[:260]}")
                 return {"state": "checkout_completed", "url": state_url or "https://chatgpt.com/"}
+            if state.get("hostedPayPalOptionMissing"):
+                now = time.time()
+                first_seen = missing_paypal_seen.get(page_id, now)
+                missing_paypal_seen[page_id] = first_seen
+                confirm_seconds = _checkout_missing_paypal_confirm_seconds()
+                elapsed = now - first_seen
+                if elapsed < confirm_seconds:
+                    _log(
+                        "      [Browser] hosted checkout 暂未发现 PayPal 入口，等待稳定确认: "
+                        f"elapsed={elapsed:.1f}/{confirm_seconds:.1f}s url={state_url[:220]}"
+                    )
+                    continue
+                _safe_screenshot(page, "/tmp/paypal_checkout_missing_paypal_option.png")
+                _log(
+                    "      [Browser] hosted checkout 没有 PayPal 选项，关闭浏览器并重开当前 checkout: "
+                    f"url={state_url[:260]} controls={str(state.get('controls') or '')[:220]}"
+                )
+                _close_checkout_context(ctx)
+                return {
+                    "state": "checkout_restart_requested",
+                    "reason": "hosted_paypal_option_missing",
+                    "url": state_url,
+                }
+            missing_paypal_seen.pop(page_id, None)
             _maybe_reinject_checkout_userscript(page, userscript_bundle, state, "keep-open")
         if not alive:
             return
@@ -8117,6 +8788,7 @@ def _capsolver_datadome_runtime(cfg: dict) -> dict:
         "max_retries": _bounded("max_retries", 3, 0, 10),
         "poll_interval_ms": _bounded("poll_interval_ms", 2500, 500, 30000),
         "poll_timeout_s": _bounded("poll_timeout_s", 120, 10, 600),
+        "page_retry_timeout_s": _bounded("page_retry_timeout_s", 30, 10, 120),
         "target_hosts": target_hosts,
         "captcha_hosts": captcha_hosts,
     }
@@ -8247,8 +8919,50 @@ def _firefox_datadome_background_module(datadome_cfg: dict) -> str:
 // ---------------- CapSolver DataDome integration ----------------
 const DATADOME_RUNTIME = {runtime};
 const datadomeInflight = new Map();
+const datadomeTabRetryState = new Map();
+const DATADOME_DEFAULT_URL_PATTERN_HINT = 'geo.captcha-delivery.com/captcha/';
 
-async function solveDatadomeOnce(captchaUrl, websiteURL, tabId) {{
+function datadomePageRetryTimeoutMs() {{
+  const seconds = Number((DATADOME_RUNTIME && DATADOME_RUNTIME.page_retry_timeout_s) || 30);
+  return Math.max(10, Math.min(seconds || 30, 120)) * 1000;
+}}
+
+async function withDatadomeSolveTimeout(work) {{
+  // CapSolver can remain "processing" for too long; abort the browser-side wait
+  // so the current DataDome iframe gets a fresh challenge instead of hanging.
+  const controller = new AbortController();
+  const timeoutMs = datadomePageRetryTimeoutMs();
+  const timer = setTimeout(() => controller.abort(new Error('solve_timeout_30s')), timeoutMs);
+  try {{
+    return await work(controller.signal);
+  }} catch (e) {{
+    const aborted = controller.signal.aborted || String(e && e.name || '').toLowerCase() === 'aborterror';
+    if (aborted) return {{ ok: false, error: 'solve_timeout_30s' }};
+    return {{ ok: false, error: String(e && e.message || e || 'solve_failed') }};
+  }} finally {{
+    clearTimeout(timer);
+  }}
+}}
+
+async function refreshDatadomePageForRetry(tabId, reason) {{
+  if (tabId === undefined || tabId < 0) return;
+  const maxRefreshes = Number((DATADOME_RUNTIME && DATADOME_RUNTIME.max_retries) || 0);
+  const count = Number(datadomeTabRetryState.get(tabId) || 0) + 1;
+  if (count > maxRefreshes) {{
+    console.warn('[ccpay datadome] retry refresh limit reached count=' + count + ' reason=' + reason);
+    return false;
+  }}
+  datadomeTabRetryState.set(tabId, count);
+  console.warn('[ccpay datadome] refresh page for retry count=' + count + ' reason=' + reason);
+  try {{
+    await browser.tabs.reload(tabId, {{ bypassCache: true }});
+  }} catch (e) {{
+    console.warn('[ccpay datadome] retry reload failed', e && e.message || e);
+  }}
+  return true;
+}}
+
+async function solveDatadomeOnce(captchaUrl, websiteURL, tabId, abortSignal) {{
   const cfg = DATADOME_RUNTIME;
   const taskBody = {{
     clientKey: cfg.api_key,
@@ -8266,6 +8980,7 @@ async function solveDatadomeOnce(captchaUrl, websiteURL, tabId) {{
       method: 'POST',
       headers: {{ 'Content-Type': 'application/json' }},
       body: JSON.stringify(taskBody),
+      signal: abortSignal,
     }});
   }} catch (e) {{
     return {{ ok: false, error: 'createTask_network: ' + (e && e.message || e) }};
@@ -8277,14 +8992,18 @@ async function solveDatadomeOnce(captchaUrl, websiteURL, tabId) {{
   }}
   const taskId = create.taskId;
   const deadline = Date.now() + (cfg.poll_timeout_s * 1000);
-  while (Date.now() < deadline) {{
+  while (Date.now() < deadline && !(abortSignal && abortSignal.aborted)) {{
     await new Promise((r) => setTimeout(r, cfg.poll_interval_ms));
+    if (abortSignal && abortSignal.aborted) {{
+      return {{ ok: false, error: 'solve_timeout_30s' }};
+    }}
     let pollResp;
     try {{
       pollResp = await fetch(cfg.api_url + '/getTaskResult', {{
         method: 'POST',
         headers: {{ 'Content-Type': 'application/json' }},
         body: JSON.stringify({{ clientKey: cfg.api_key, taskId: taskId }}),
+        signal: abortSignal,
       }});
     }} catch (e) {{
       console.warn('[ccpay datadome] poll network', e && e.message || e);
@@ -8295,6 +9014,7 @@ async function solveDatadomeOnce(captchaUrl, websiteURL, tabId) {{
     if (got.status === 'ready' && got.solution && got.solution.cookie) {{
       const applied = await applyDatadomeCookie(got.solution.cookie, websiteURL);
       if (!applied) return {{ ok: false, error: 'cookie_apply_failed' }};
+      datadomeTabRetryState.delete(tabId);
       try {{ await browser.tabs.reload(tabId, {{ bypassCache: true }}); }} catch (_e) {{}}
       return {{ ok: true }};
     }}
@@ -8380,10 +9100,12 @@ async function handleSolveDatadome(message, sender) {{
   const promise = (async () => {{
     let lastErr = '';
     for (let attempt = 0; attempt <= maxRetries; attempt++) {{
-      const r = await solveDatadomeOnce(captchaUrl, websiteURL, tabId);
+      const r = await withDatadomeSolveTimeout((signal) => solveDatadomeOnce(captchaUrl, websiteURL, tabId, signal));
       console.info('[ccpay datadome] attempt=' + (attempt + 1) + '/' + (maxRetries + 1) + ' result=' + JSON.stringify(r));
       if (r.ok) return r;
       lastErr = r.error || 'unknown';
+      const refreshed = await refreshDatadomePageForRetry(tabId, lastErr);
+      return {{ ok: false, error: lastErr, refreshed: Boolean(refreshed) }};
     }}
     return {{ ok: false, error: lastErr }};
   }})();
@@ -8547,6 +9269,114 @@ def _firefox_checkout_completion_watcher_script() -> str:
 """
 
 
+def _firefox_hosted_checkout_watcher_script() -> str:
+    """Return a Firefox content script that restarts hosted checkout when PayPal is absent."""
+    return """
+(() => {
+  const host = String(location.hostname || '').toLowerCase();
+  if (host !== 'pay.openai.com' && host !== 'checkout.stripe.com') {
+    return;
+  }
+  if (window.__ccpayHostedCheckoutWatcherReady) {
+    return;
+  }
+  window.__ccpayHostedCheckoutWatcherReady = true;
+  const runtimeApi = typeof browser !== 'undefined' ? browser : chrome;
+  const startedAt = Date.now();
+
+  const visibleText = (el) => {
+    if (!el) {
+      return '';
+    }
+    return [
+      el.id,
+      el.name,
+      el.getAttribute && el.getAttribute('aria-label'),
+      el.getAttribute && el.getAttribute('data-testid'),
+      el.textContent
+    ].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();
+  };
+
+  const isVisible = (el) => {
+    if (!el) {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    const style = window.getComputedStyle(el);
+    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+  };
+
+  const hasPayPalOption = () => {
+    return Array.from(document.querySelectorAll('button, [role="button"], label, [data-testid]'))
+      .some((el) => {
+        if (!isVisible(el)) {
+          return false;
+        }
+        const text = visibleText(el);
+        const testId = el.getAttribute && el.getAttribute('data-testid') || '';
+        return /paypal-accordion-item-button/i.test(testId) || /Pay\\s*with\\s*PayPal|\\bPayPal\\b/i.test(text);
+      });
+  };
+
+  const hasHostedPaymentMethodLoaded = () => {
+    const text = document.body ? (document.body.innerText || document.body.textContent || '') : '';
+    return /Payment method/i.test(text) && (
+      /Card information|Cardholder name|Billing address/i.test(text) ||
+      Array.from(document.querySelectorAll('input, iframe, button, [role="button"]')).some(isVisible)
+    );
+  };
+
+  const hasCardOnlyPaymentMethod = () => {
+    const text = document.body ? (document.body.innerText || document.body.textContent || '') : '';
+    return /Payment method/i.test(text) && /\\bCard\\b/i.test(text) && !hasPayPalOption();
+  };
+
+  const reportMissingPayPal = () => {
+    if (window.__ccpayHostedPayPalMissingReported) {
+      return true;
+    }
+    if (!hasHostedPaymentMethodLoaded() || !hasCardOnlyPaymentMethod()) {
+      return false;
+    }
+    if (Date.now() - startedAt < 20000) {
+      return false;
+    }
+    window.__ccpayHostedPayPalMissingReported = true;
+    console.warn('[ccpay userscript] hosted checkout PayPal option missing; requesting Firefox relaunch');
+    Promise.resolve(runtimeApi.runtime.sendMessage({
+      type: 'ccpay_checkout_restart_requested',
+      reason: 'hosted_paypal_option_missing',
+      url: location.href,
+      title: document.title || ''
+    })).catch(() => {});
+    return true;
+  };
+
+  const schedule = () => {
+    reportMissingPayPal();
+    setTimeout(reportMissingPayPal, 8000);
+    setTimeout(reportMissingPayPal, 20000);
+    setTimeout(reportMissingPayPal, 30000);
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', schedule, { once: true });
+  } else {
+    schedule();
+  }
+
+  try {
+    const observer = new MutationObserver(() => reportMissingPayPal());
+    observer.observe(document.documentElement || document, {
+      childList: true,
+      subtree: true,
+      characterData: true
+    });
+  } catch (_err) {}
+})();
+"""
+
+
 def _firefox_neterror_refresh_config(browser_cfg: dict) -> dict:
     """Build bounded Firefox network-error refresh settings for Stripe redirect pages."""
     def bounded_int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -8577,19 +9407,31 @@ def _firefox_paypal_error_refresh_config(browser_cfg: dict) -> dict:
     }
 
 
-def _firefox_paypal_generic_error_restart_attempts(browser_cfg: dict) -> int:
-    """Bound Firefox relaunches for PayPal genericError pages so retries cannot loop forever."""
+def _paypal_checkout_browser_restart_attempts(browser_cfg: dict) -> int:
+    """Bound browser relaunches inside the PayPal checkout stage only."""
     try:
-        value = int((browser_cfg or {}).get("firefox_paypal_generic_error_restart_attempts", 2))
+        value = int((browser_cfg or {}).get(
+            "paypal_checkout_browser_restart_attempts",
+            (browser_cfg or {}).get("firefox_paypal_generic_error_restart_attempts", 2),
+        ))
     except Exception:
         value = 2
     return max(0, min(value, 5))
+
+
+def _firefox_paypal_generic_error_restart_attempts(browser_cfg: dict) -> int:
+    """Backward-compatible name for Firefox checkout-stage browser relaunches."""
+    return _paypal_checkout_browser_restart_attempts(browser_cfg)
 
 
 def _firefox_paypal_refresh_watcher_script(refresh_config: dict | None = None) -> str:
     """Return a content script for PayPal static error pages and terminal genericError pages."""
     return f"""
 (() => {{
+  if (window.__ccpayPaypalRefreshWatcherReady) {{
+    return;
+  }}
+  window.__ccpayPaypalRefreshWatcherReady = true;
   const REFRESH_CONFIG = {json.dumps(refresh_config or {"attempts": 3, "delay_ms": 1500}, ensure_ascii=True)};
   const ERROR_TEXT = 'Please enable JS and disable any ad blocker';
   const runtimeApi = typeof browser !== 'undefined' ? browser : chrome;
@@ -8602,26 +9444,45 @@ def _firefox_paypal_refresh_watcher_script(refresh_config: dict | None = None) -
     return host === 'paypal.com' || host === 'www.paypal.com';
   }}
 
+  function visiblePaypalErrorText() {{
+    const body = document.body;
+    const bodyText = String((body && (body.innerText || body.textContent)) || '');
+    const selector = '[data-testid="page-level-error-message"],[data-error-key],[role="alert"]';
+    const elementText = Array.from(document.querySelectorAll(selector))
+      .map((el) => String(el && (el.innerText || el.textContent) || '').trim())
+      .filter(Boolean)
+      .join('\\n');
+    return (bodyText + '\\n' + elementText).trim();
+  }}
+
   function checkGenericErrorAndRestart() {{
     if (!isPaypalTopPage()) {{
       return false;
     }}
-    const bodyText = String(document.body && document.body.innerText || '');
+    const bodyText = visiblePaypalErrorText();
+    const lowerText = bodyText.toLowerCase();
     const path = String(location.pathname || '');
-    const isGenericErrorUrl = /\\/checkoutweb\\/genericError/i.test(path);
-    const isGenericErrorText = /Sorry,\\s*something went wrong\\.\\s*Please try again\\./i.test(bodyText)
-      && /Return to merchant/i.test(bodyText);
-    if (!isGenericErrorUrl && !isGenericErrorText) {{
+    const genericErrorPath = 'checkoutweb/genericError';
+    const isGenericErrorUrl = path.toLowerCase().includes('/' + genericErrorPath.toLowerCase());
+    const isGenericErrorText = (/Sorry,\\s*something went wrong\\.\\s*Please try again\\./i.test(bodyText)
+      && /Return to merchant/i.test(bodyText))
+      || (/遇到了一些问题/.test(bodyText) && (/请稍后重试/.test(bodyText) || /请重试/.test(bodyText)));
+    const isSecurityChallengeBlocked = (
+      (/您已被阻止|you(?:'|’)?ve been blocked|you have been blocked/i.test(bodyText)) &&
+      (/无法加载安全挑战|unable to load (?:the )?security challenge|could(?: not|n't) load (?:the )?security challenge/i.test(bodyText))
+    );
+    if (!isGenericErrorUrl && !isGenericErrorText && !isSecurityChallengeBlocked) {{
       return false;
     }}
-    if (window.__ccpayPaypalGenericErrorReported) {{
+    const restartReason = isSecurityChallengeBlocked ? 'paypal_security_challenge_blocked' : 'paypal_generic_error';
+    if (window.__ccpayPaypalRestartReportedReason === restartReason) {{
       return true;
     }}
-    window.__ccpayPaypalGenericErrorReported = true;
-    console.warn('[ccpay userscript] PayPal checkoutweb/genericError; requesting Firefox relaunch');
+    window.__ccpayPaypalRestartReportedReason = restartReason;
+    console.warn('[ccpay userscript] PayPal restart page detected; requesting Firefox relaunch reason=' + restartReason);
     Promise.resolve(runtimeApi.runtime.sendMessage({{
       type: 'ccpay_checkout_restart_requested',
-      reason: 'paypal_generic_error',
+      reason: restartReason,
       url: location.href,
       title: document.title || ''
     }})).catch(() => {{}});
@@ -8655,14 +9516,116 @@ def _firefox_paypal_refresh_watcher_script(refresh_config: dict | None = None) -
     }}, delayMs);
   }}
 
-  if (document.readyState === 'loading') {{
-    document.addEventListener('DOMContentLoaded', checkAndRefresh, {{ once: true }});
-  }} else {{
-    checkAndRefresh();
+  function installPersistentGenericErrorWatch() {{
+    let reported = false;
+    const reportIfNeeded = () => {{
+      if (reported) {{
+        return true;
+      }}
+      reported = checkGenericErrorAndRestart();
+      return reported;
+    }};
+    // PayPal often renders login-level generic errors after the initial page-idle checks.
+    const intervalId = setInterval(() => {{
+      if (reportIfNeeded()) {{
+        clearInterval(intervalId);
+      }}
+    }}, 1000);
+    try {{
+      const observer = new MutationObserver(() => {{
+        if (reportIfNeeded()) {{
+          observer.disconnect();
+          clearInterval(intervalId);
+        }}
+      }});
+      observer.observe(document.documentElement || document, {{
+        childList: true,
+        subtree: true,
+        characterData: true
+      }});
+    }} catch (_err) {{}}
   }}
-  setTimeout(checkAndRefresh, 2000);
-  setTimeout(checkGenericErrorAndRestart, 4000);
+
+  function startWatching() {{
+    checkAndRefresh();
+    setTimeout(checkAndRefresh, 2000);
+    setTimeout(checkGenericErrorAndRestart, 4000);
+    installPersistentGenericErrorWatch();
+  }}
+
+  if (document.readyState === 'loading') {{
+    document.addEventListener('DOMContentLoaded', startWatching, {{ once: true }});
+  }} else {{
+    startWatching();
+  }}
 }})();
+"""
+
+
+def _firefox_paypal_security_challenge_watcher_script() -> str:
+    """Return a content script for PayPal DDC iframe security-challenge block pages."""
+    return r"""
+(() => {
+  if (window.__ccpayPaypalSecurityChallengeWatcherReady) return;
+  window.__ccpayPaypalSecurityChallengeWatcherReady = true;
+  const runtimeApi = typeof browser !== 'undefined' ? browser : chrome;
+
+  function pageText() {
+    const body = document.body;
+    return String((body && (body.innerText || body.textContent)) || '');
+  }
+
+  function isSecurityChallengeBlocked(text) {
+    return (
+      (/您已被阻止|you(?:'|’)?ve been blocked|you have been blocked/i.test(text)) &&
+      (/无法加载安全挑战|unable to load (?:the )?security challenge|could(?: not|n't) load (?:the )?security challenge/i.test(text))
+    );
+  }
+
+  function reportBlockedPage() {
+    if (window.__ccpayPaypalSecurityChallengeReported) {
+      return true;
+    }
+    const text = pageText();
+    if (!isSecurityChallengeBlocked(text)) {
+      return false;
+    }
+    window.__ccpayPaypalSecurityChallengeReported = true;
+    console.warn('[ccpay userscript] PayPal DDC security challenge blocked; requesting Firefox relaunch');
+    Promise.resolve(runtimeApi.runtime.sendMessage({
+      type: 'ccpay_checkout_restart_requested',
+      reason: 'paypal_security_challenge_blocked',
+      url: location.href,
+      title: document.title || ''
+    })).catch(() => {});
+    return true;
+  }
+
+  function scheduleChecks() {
+    reportBlockedPage();
+    setTimeout(reportBlockedPage, 1000);
+    setTimeout(reportBlockedPage, 3000);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', scheduleChecks, { once: true });
+  } else {
+    scheduleChecks();
+  }
+
+  try {
+    const observer = new MutationObserver(() => {
+      if (reportBlockedPage()) {
+        observer.disconnect();
+      }
+    });
+    observer.observe(document.documentElement || document, {
+      childList: true,
+      subtree: true,
+      characterData: true
+    });
+  } catch (_err) {}
+})();
 """
 
 
@@ -8676,14 +9639,27 @@ def _firefox_checkout_extension_background(
     """Return a Firefox extension background script for allowed GM-style requests."""
     allowed = sorted({str(host or "").strip().lower() for host in connect_hosts if str(host or "").strip()})
     callback_url = str((completion_callback or {}).get("url") or "")
+    network_callback_url = str((completion_callback or {}).get("network_url") or "")
     callback_token = str((completion_callback or {}).get("token") or "")
     return f"""
 const ALLOWED_HOSTS = new Set({json.dumps(allowed, ensure_ascii=True)});
 const COMPLETION_CALLBACK_URL = {json.dumps(callback_url, ensure_ascii=True)};
+const NETWORK_TRACE_CALLBACK_URL = {json.dumps(network_callback_url, ensure_ascii=True)};
 const COMPLETION_CALLBACK_TOKEN = {json.dumps(callback_token, ensure_ascii=True)};
 const NETERROR_REFRESH = {json.dumps(neterror_refresh or {"attempts": 3, "delay_ms": 1500}, ensure_ascii=True)};
 const STRIPE_REDIRECT_REFRESH_HOSTS = new Set(['pm-redirects.stripe.com']);
 const stripeRedirectRefreshAttempts = new Map();
+const TRACE_RESOURCE_TYPES = new Set(['xmlhttprequest', 'fetch', 'websocket', 'ping', 'beacon', 'other']);
+const TRACE_URL_FILTERS = [
+  '*://pay.openai.com/*',
+  '*://checkout.stripe.com/*',
+  '*://paypal.com/*',
+  '*://www.paypal.com/*',
+  '*://chatgpt.com/*',
+  '*://www.chatgpt.com/*',
+  '*://geo.ddc.paypal.com/*',
+  '*://geo.captcha-delivery.com/*'
+];
 
 function firstAllowedCheckoutSmsCode(text, ignoredCodes = []) {{
   const ignored = new Set((ignoredCodes || []).map((code) => String(code)));
@@ -8781,6 +9757,69 @@ async function notifyCheckoutRestartRequested(message, sender) {{
   return {{ ok: true }};
 }}
 
+function isLocalTraceCallbackUrl(parsed) {{
+  if (!parsed || !['127.0.0.1', 'localhost'].includes(parsed.hostname)) {{
+    return false;
+  }}
+  return parsed.pathname === '/network' || parsed.pathname === '/complete' || parsed.pathname === '/restart';
+}}
+
+function shouldTraceFirefoxRequest(details) {{
+  if (!NETWORK_TRACE_CALLBACK_URL || !COMPLETION_CALLBACK_TOKEN || !details || !details.url) {{
+    return false;
+  }}
+  if (!TRACE_RESOURCE_TYPES.has(String(details.type || '').toLowerCase())) {{
+    return false;
+  }}
+  try {{
+    const parsed = new URL(String(details.url || ''));
+    if (isLocalTraceCallbackUrl(parsed)) {{
+      return false;
+    }}
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'wss:';
+  }} catch (_err) {{
+    return false;
+  }}
+}}
+
+function compactFirefoxTraceDetails(details, eventName) {{
+  return {{
+    event: eventName,
+    requestId: details.requestId,
+    tabId: details.tabId,
+    frameId: details.frameId,
+    parentFrameId: details.parentFrameId,
+    method: details.method,
+    type: details.type,
+    url: details.url,
+    statusCode: details.statusCode,
+    ip: details.ip,
+    fromCache: details.fromCache,
+    requestHeaders: details.requestHeaders || [],
+    responseHeaders: details.responseHeaders || [],
+    requestBody: details.requestBody || undefined,
+    error: details.error || ''
+  }};
+}}
+
+async function sendFirefoxNetworkTrace(details, eventName) {{
+  if (!shouldTraceFirefoxRequest(details)) {{
+    return;
+  }}
+  try {{
+    const url = new URL(NETWORK_TRACE_CALLBACK_URL);
+    url.searchParams.set('token', COMPLETION_CALLBACK_TOKEN);
+    await fetch(url.toString(), {{
+      method: 'POST',
+      credentials: 'omit',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify(compactFirefoxTraceDetails(details, eventName))
+    }});
+  }} catch (err) {{
+    console.warn('[ccpay userscript] ccpay_trace_firefox_network failed: ' + String(err && err.message || err));
+  }}
+}}
+
 function shouldRefreshStripeRedirectError(details) {{
   if (!details || details.frameId !== 0 || details.tabId === undefined || details.tabId < 0) {{
     return false;
@@ -8832,6 +9871,30 @@ if (browser.webNavigation && browser.webNavigation.onErrorOccurred) {{
   }});
 }}
 
+if (browser.webRequest && NETWORK_TRACE_CALLBACK_URL) {{
+  // Native Firefox is not Playwright-controlled, so the temporary extension
+  // streams interface-level network events back to the local Python process.
+  browser.webRequest.onBeforeRequest.addListener(
+    (details) => {{ sendFirefoxNetworkTrace(details, 'request'); }},
+    {{ urls: TRACE_URL_FILTERS }},
+    ['requestBody']
+  );
+  browser.webRequest.onBeforeSendHeaders.addListener(
+    (details) => {{ sendFirefoxNetworkTrace(details, 'request_headers'); }},
+    {{ urls: TRACE_URL_FILTERS }},
+    ['requestHeaders']
+  );
+  browser.webRequest.onHeadersReceived.addListener(
+    (details) => {{ sendFirefoxNetworkTrace(details, 'response'); }},
+    {{ urls: TRACE_URL_FILTERS }},
+    ['responseHeaders']
+  );
+  browser.webRequest.onErrorOccurred.addListener(
+    (details) => {{ sendFirefoxNetworkTrace(details, 'error'); }},
+    {{ urls: TRACE_URL_FILTERS }}
+  );
+}}
+
 browser.runtime.onMessage.addListener((message, sender) => {{
   if (!message || message.type === undefined) {{
     return undefined;
@@ -8881,6 +9944,10 @@ def _write_firefox_checkout_extension(
         "paypal.com",
         "www.paypal.com",
     ]
+    paypal_security_challenge_hosts = [
+        "geo.captcha-delivery.com",
+        "geo.ddc.paypal.com",
+    ]
     completion_hosts = ["chatgpt.com", "www.chatgpt.com"]
     datadome_cfg = _capsolver_datadome_runtime(cfg)
     datadome_extra_perms: set[str] = set()
@@ -8896,12 +9963,27 @@ def _write_firefox_checkout_extension(
         }
         for host in datadome_captcha_hosts:
             datadome_extra_perms.add(f"*://{host}/*")
+            paypal_security_challenge_hosts.append(host)
         for host in datadome_target_hosts:
             datadome_extra_perms.add(f"*://{host}/*")
             datadome_extra_perms.add(f"*://*.{host}/*")
+    paypal_security_challenge_hosts = sorted({
+        str(host or "").strip().lower()
+        for host in paypal_security_challenge_hosts
+        if str(host or "").strip()
+    })
     permissions = sorted(
         {f"*://{host}/*" for host in checkout_hosts + completion_hosts + connect_hosts}
-        | {"*://pm-redirects.stripe.com/*", "http://127.0.0.1/*", "http://localhost/*", "tabs", "webNavigation"}
+        | {f"*://{host}/*" for host in paypal_security_challenge_hosts}
+        | {
+            "<all_urls>",
+            "*://pm-redirects.stripe.com/*",
+            "http://127.0.0.1/*",
+            "http://localhost/*",
+            "tabs",
+            "webNavigation",
+            "webRequest",
+        }
         | datadome_extra_perms
     )
     content_scripts = [{
@@ -8910,10 +9992,20 @@ def _write_firefox_checkout_extension(
         "run_at": "document_start",
         "all_frames": False,
     }, {
+        "matches": ["*://pay.openai.com/*", "*://checkout.stripe.com/*"],
+        "js": ["hosted_checkout_watcher.js"],
+        "run_at": "document_idle",
+        "all_frames": False,
+    }, {
         "matches": ["*://paypal.com/*", "*://www.paypal.com/*"],
         "js": ["paypal_refresh_watcher.js"],
         "run_at": "document_idle",
         "all_frames": False,
+    }, {
+        "matches": [f"*://{host}/captcha/*" for host in paypal_security_challenge_hosts],
+        "js": ["paypal_security_challenge_watcher.js"],
+        "run_at": "document_idle",
+        "all_frames": True,
     }, {
         "matches": [f"*://{host}/*" for host in completion_hosts],
         "js": ["completion_watcher.js"],
@@ -8960,6 +10052,10 @@ def _write_firefox_checkout_extension(
         ))
     with open(os.path.join(extension_dir, "paypal_refresh_watcher.js"), "w", encoding="utf-8") as f:
         f.write(_firefox_paypal_refresh_watcher_script(_firefox_paypal_error_refresh_config(browser_cfg or {})))
+    with open(os.path.join(extension_dir, "hosted_checkout_watcher.js"), "w", encoding="utf-8") as f:
+        f.write(_firefox_hosted_checkout_watcher_script())
+    with open(os.path.join(extension_dir, "paypal_security_challenge_watcher.js"), "w", encoding="utf-8") as f:
+        f.write(_firefox_paypal_security_challenge_watcher_script())
     with open(os.path.join(extension_dir, "completion_watcher.js"), "w", encoding="utf-8") as f:
         f.write(_firefox_checkout_completion_watcher_script())
     with open(os.path.join(extension_dir, "checkout_userscript.js"), "w", encoding="utf-8") as f:
@@ -9004,10 +10100,15 @@ def _firefox_web_ext_command(browser_cfg: dict) -> list[str]:
     raise RuntimeError("找不到 web-ext/npx，无法给 Firefox 自动注入 checkout 脚本")
 
 
-def _start_firefox_checkout_completion_server() -> tuple[object, dict, dict]:
-    """Start a loopback callback used by the Firefox extension to report completion."""
+def _start_firefox_checkout_completion_server(
+    *,
+    enable_completion: bool = True,
+    network_trace_path: str = "",
+) -> tuple[object, dict, dict]:
+    """Start loopback callbacks used by the Firefox extension for browser events."""
     token = uuid.uuid4().hex
     completed = threading.Event()
+    network_trace_path = os.path.abspath(os.path.expanduser(str(network_trace_path or ""))) if network_trace_path else ""
     state = {
         "completed": False,
         "restart_requested": False,
@@ -9016,6 +10117,7 @@ def _start_firefox_checkout_completion_server() -> tuple[object, dict, dict]:
         "restart_reason": "",
         "token": token,
         "event": completed,
+        "network_trace_path": network_trace_path,
     }
 
     class _CompletionHandler(http.server.BaseHTTPRequestHandler):
@@ -9032,7 +10134,7 @@ def _start_firefox_checkout_completion_server() -> tuple[object, dict, dict]:
 
         def do_POST(self):
             parsed_path = urllib.parse.urlsplit(self.path)
-            if parsed_path.path not in {"/complete", "/restart"}:
+            if parsed_path.path not in {"/complete", "/restart", "/network"}:
                 self._write_json(404, {"ok": False, "error": "not_found"})
                 return
 
@@ -9041,10 +10143,40 @@ def _start_firefox_checkout_completion_server() -> tuple[object, dict, dict]:
                 self._write_json(403, {"ok": False, "error": "bad_token"})
                 return
 
+            if parsed_path.path == "/network":
+                if not network_trace_path:
+                    self._write_json(204, {"ok": True, "skipped": True})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or 0)
+                except Exception:
+                    length = 0
+                raw_body = self.rfile.read(min(length, 1024 * 1024)) if length > 0 else b"{}"
+                try:
+                    payload = json.loads(raw_body.decode("utf-8", "replace") or "{}")
+                except Exception:
+                    payload = {"event": "parse_error", "raw": raw_body.decode("utf-8", "replace")[:500]}
+                if isinstance(payload, dict) and str(payload.get("type") or "").lower() in _FIREFOX_NETWORK_TRACE_TYPES:
+                    _append_firefox_network_trace(network_trace_path, payload)
+                self._write_json(200, {"ok": True})
+                return
+
+            if not enable_completion:
+                self._write_json(204, {"ok": True, "skipped": True})
+                return
+
             if parsed_path.path == "/restart":
                 restart_url = (query.get("url") or [""])[0]
                 parsed_restart = urllib.parse.urlsplit(restart_url)
-                if (parsed_restart.hostname or "").lower() not in {"paypal.com", "www.paypal.com"}:
+                restart_hosts = {
+                    "pay.openai.com",
+                    "checkout.stripe.com",
+                    "paypal.com",
+                    "www.paypal.com",
+                    "geo.captcha-delivery.com",
+                    "geo.ddc.paypal.com",
+                }
+                if (parsed_restart.hostname or "").lower() not in restart_hosts:
                     self._write_json(400, {"ok": False, "error": "unexpected_restart_host"})
                     return
 
@@ -9077,6 +10209,7 @@ def _start_firefox_checkout_completion_server() -> tuple[object, dict, dict]:
     port = int(httpd.server_address[1])
     callback = {
         "url": f"http://127.0.0.1:{port}/complete",
+        "network_url": f"http://127.0.0.1:{port}/network" if network_trace_path else "",
         "token": token,
     }
     state["server_thread"] = thread
@@ -9143,6 +10276,15 @@ def _stop_firefox_checkout_process(proc, log_path: str, wait_timeout: float = 5.
         _log(f"      [Browser] Firefox checkout 强制收尾异常: {exc}")
 
 
+def _checkout_browser_timeout_seconds(browser_cfg: dict) -> int:
+    """Bound the visible checkout wait so a stuck Firefox cannot hold the queue forever."""
+    try:
+        value = int((browser_cfg or {}).get("checkout_browser_timeout_s", 600) or 600)
+    except (TypeError, ValueError):
+        value = 600
+    return max(1, min(value, 3600))
+
+
 def _open_checkout_url_in_firefox(
     checkout_url: str,
     cfg: dict,
@@ -9156,7 +10298,10 @@ def _open_checkout_url_in_firefox(
     keep_open = browser_cfg.get("open_keep_alive", True) is not False
     firefox_binary = _firefox_binary_from_cfg(browser_cfg)
     restart_limit = _firefox_paypal_generic_error_restart_attempts(browser_cfg) if keep_open else 0
+    restart_returns_to_parent = bool(browser_cfg.get("firefox_restart_returns_to_parent"))
+    browser_timeout_s = _checkout_browser_timeout_seconds(browser_cfg) if keep_open else 0
     restart_count = 0
+    network_trace_log = _firefox_network_trace_path(browser_cfg)
 
     datadome_cfg = _capsolver_datadome_runtime(cfg)
     if datadome_cfg:
@@ -9181,8 +10326,12 @@ def _open_checkout_url_in_firefox(
         completion_server = None
         completion_state = None
         completion_callback = None
-        if keep_open:
-            completion_server, completion_state, completion_callback = _start_firefox_checkout_completion_server()
+        completion_server, completion_state, completion_callback = _start_firefox_checkout_completion_server(
+            enable_completion=keep_open,
+            network_trace_path=network_trace_log,
+        )
+        if network_trace_log:
+            _log(f"      [Browser] Firefox 接口请求日志={network_trace_log}")
         extension_dir = _write_firefox_checkout_extension(cfg, profile_dir, completion_callback=completion_callback)
         _log(f"      [Browser] Firefox extension={extension_dir}")
         cmd = (
@@ -9204,7 +10353,8 @@ def _open_checkout_url_in_firefox(
                 proc = subprocess.Popen(cmd, stdout=log_file, stderr=log_file, start_new_session=True)
             _log(f"      [Browser] Firefox pid={getattr(proc, 'pid', '?')} web-ext-log={log_path}")
             if keep_open:
-                _log("      [Browser] Firefox 将保持打开；跳回 ChatGPT 后会自动关闭并标记完成")
+                opened_at = time.time()
+                _log(f"      [Browser] Firefox 将保持打开；跳回 ChatGPT 后会自动关闭并标记完成；超时={browser_timeout_s}s")
                 completion_event = completion_state.get("event") if completion_state else None
                 while True:
                     if completion_event is not None and completion_event.wait(timeout=1):
@@ -9217,10 +10367,11 @@ def _open_checkout_url_in_firefox(
                                 "browser": "firefox",
                                 "url": completed_url,
                                 "input_url": checkout_url,
-                                "profile": profile_dir,
-                                "extension": extension_dir,
-                                "web_ext_log": log_path,
-                            }
+	                                "profile": profile_dir,
+	                                "extension": extension_dir,
+	                                "web_ext_log": log_path,
+	                                "network_trace_log": network_trace_log,
+	                            }
                             if restart_count:
                                 result["restart_count"] = restart_count
                             return result
@@ -9234,6 +10385,18 @@ def _open_checkout_url_in_firefox(
                                 f"reason={restart_reason} url={restart_url[:260]}"
                             )
                             _stop_firefox_checkout_process(proc, log_path)
+                            if restart_returns_to_parent:
+                                return {
+                                    "state": "checkout_restart_requested",
+                                    "browser": "firefox",
+                                    "reason": restart_reason,
+                                    "url": restart_url,
+                                    "input_url": checkout_url,
+                                    "profile": profile_dir,
+                                    "extension": extension_dir,
+                                    "web_ext_log": log_path,
+                                    "network_trace_log": network_trace_log,
+                                }
                             if restart_count >= restart_limit:
                                 raise RuntimeError(
                                     f"PayPal checkout 错误页反复出现，已达到 Firefox 重开上限 {restart_limit}"
@@ -9241,6 +10404,25 @@ def _open_checkout_url_in_firefox(
                             restart_count += 1
                             _log(f"      [Browser] 重新发起 Firefox checkout 流程 ({restart_count}/{restart_limit})")
                             break
+
+                    if browser_timeout_s > 0 and time.time() - opened_at >= browser_timeout_s:
+                        _log(f"      [Browser] Firefox checkout 打开超过 {browser_timeout_s}s 未完成，关闭并标记 pay 超时")
+                        _stop_firefox_checkout_process(proc, log_path)
+                        result = {
+                            "state": "checkout_browser_timeout",
+                            "browser": "firefox",
+                            "reason": "超时pay失败,请重试",
+                            "timeout_s": browser_timeout_s,
+                            "url": getattr(proc, "url", "") or checkout_url,
+                            "input_url": checkout_url,
+                            "profile": profile_dir,
+                            "extension": extension_dir,
+                            "web_ext_log": log_path,
+                            "network_trace_log": network_trace_log,
+                        }
+                        if restart_count:
+                            result["restart_count"] = restart_count
+                        return result
 
                     poll = getattr(proc, "poll", None)
                     exit_code = poll() if callable(poll) else getattr(proc, "returncode", None)
@@ -9259,10 +10441,11 @@ def _open_checkout_url_in_firefox(
                 "browser": "firefox",
                 "url": checkout_url,
                 "input_url": checkout_url,
-                "profile": profile_dir,
-                "extension": extension_dir,
-                "web_ext_log": log_path,
-            }
+	                "profile": profile_dir,
+	                "extension": extension_dir,
+	                "web_ext_log": log_path,
+	                "network_trace_log": network_trace_log,
+	            }
             if restart_count:
                 result["restart_count"] = restart_count
             return result
@@ -9305,14 +10488,12 @@ def _open_checkout_url_in_camoufox(
     browser_cfg = cfg.get("paypal_browser") if isinstance(cfg.get("paypal_browser"), dict) else {}
     goto_timeout = int(browser_cfg.get("open_timeout_ms", 60000) or 60000)
     screenshot_path = str(browser_cfg.get("open_screenshot_path") or "/tmp/paypal_checkout_open.png")
-    profile_dir = _checkout_open_profile_dir(browser_cfg, checkout_url)
+    profile_dir = ""
     headless = bool(browser_cfg.get("open_headless", False))
     keep_open = browser_cfg.get("open_keep_alive", True) is not False
+    restart_limit = _paypal_checkout_browser_restart_attempts(browser_cfg) if keep_open else 0
+    restart_count = 0
 
-    _log("      [Browser] 启动 Camoufox 打开 PayPal checkout 长链接 ...")
-    _log(f"      [Browser] headless={'yes' if headless else 'no (visible)'}")
-    _log(f"      [Browser] profile={profile_dir}")
-    os.makedirs(profile_dir, exist_ok=True)
     cf_proxy = _camoufox_proxy_from_url(proxy_url)
     wait_until = _checkout_open_wait_until(browser_cfg, bool(cf_proxy))
 
@@ -9378,12 +10559,15 @@ def _open_checkout_url_in_camoufox(
                 _log("      [Browser] 浏览器将保持打开；手动关闭窗口后流程结束")
                 completion = _wait_for_camoufox_close(ctx, userscript_bundle)
                 if completion:
-                    return {
+                    result = {
                         "state": completion.get("state", "checkout_completed"),
                         "url": completion.get("url") or page.url or checkout_url,
                         "input_url": checkout_url,
                         "screenshot": screenshot_path,
                     }
+                    if completion.get("reason"):
+                        result["reason"] = completion.get("reason")
+                    return result
             return {
                 "state": "checkout_opened",
                 "url": page.url or checkout_url,
@@ -9400,7 +10584,25 @@ def _open_checkout_url_in_camoufox(
         geoip_enabled = not bool(cf_proxy)
         if cf_proxy:
             _log("      [Browser] 检测到显式代理，默认 geoip=false，跳过 Camoufox 启动前 IP 预探测")
-    return _run_with_geoip(geoip_enabled)
+    while True:
+        profile_dir = _checkout_open_profile_dir(browser_cfg, checkout_url)
+        _log("      [Browser] 启动 Camoufox 打开 PayPal checkout 长链接 ...")
+        if restart_count:
+            _log(f"      [Browser] Camoufox PayPal 阻断页后重开: attempt={restart_count + 1}")
+        _log(f"      [Browser] headless={'yes' if headless else 'no (visible)'}")
+        _log(f"      [Browser] profile={profile_dir}")
+        os.makedirs(profile_dir, exist_ok=True)
+        result = _run_with_geoip(geoip_enabled)
+        if result.get("state") == "checkout_restart_requested":
+            reason = str(result.get("reason") or "checkout_restart_requested")
+            if restart_count >= restart_limit:
+                raise RuntimeError(f"PayPal checkout 浏览器阶段反复阻断，已达到重开上限 {restart_limit}: {reason}")
+            restart_count += 1
+            _log(f"      [Browser] 仅重开 PayPal checkout 浏览器阶段 ({restart_count}/{restart_limit}) reason={reason}")
+            continue
+        if restart_count:
+            result["restart_count"] = restart_count
+        return result
 
 
 def _fetch_outlook_login_otp(
@@ -14349,6 +15551,7 @@ def _paypal_browser_authorize(
     paypal_cfg: dict,
     captcha_api_key: str = "",
     proxy_url: str = "",
+    _agreement_restart_count: int = 0,
 ) -> bool:
     """Playwright 浏览器完成 PayPal 授权全流程（登录+hCaptcha+2FA+授权）。
     当纯 HTTP 因 hCaptcha 失败时的回退路径。
@@ -14404,6 +15607,12 @@ def _paypal_browser_authorize(
     os.makedirs(_persist_profile, exist_ok=True)
     profile_existed = any(os.scandir(_persist_profile))
     _log(f"      [Browser] 持久化 profile: {_persist_profile} (existed={profile_existed})")
+    restart_limit = _paypal_checkout_browser_restart_attempts(paypal_cfg)
+    if _agreement_restart_count:
+        _log(
+            "      [Browser] PayPal 协议审批浏览器阶段重开 "
+            f"attempt={_agreement_restart_count + 1}/{restart_limit + 1}"
+        )
     with Camoufox(
         headless=not has_display,
         humanize=False,
@@ -14452,6 +15661,31 @@ def _paypal_browser_authorize(
                     if any(kw in txt for kw in _SLIDER_KWS):
                         return True
                 return False
+
+            def _paypal_security_challenge_blocked() -> bool:
+                return _paypal_security_challenge_blocked_page(page)
+
+            def _restart_paypal_agreement_browser(reason: str) -> bool:
+                if _agreement_restart_count >= restart_limit:
+                    raise RuntimeError(
+                        f"PayPal 协议审批浏览器阶段反复阻断，已达到重开上限 {restart_limit}: {reason}"
+                    )
+                _safe_screenshot(page, "/tmp/paypal_agreement_security_blocked.png")
+                _log(
+                    "      [Browser] PayPal 协议审批页安全挑战阻断，"
+                    f"关闭浏览器并仅重开第二阶段 ({_agreement_restart_count + 1}/{restart_limit})"
+                )
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+                return _paypal_browser_authorize(
+                    redirect_url,
+                    paypal_cfg,
+                    captcha_api_key=captcha_api_key,
+                    proxy_url=proxy_url,
+                    _agreement_restart_count=_agreement_restart_count + 1,
+                )
             ddc_frame = any("ddc" in f.url or "captcha" in f.url
                              for f in page.frames if f.url != page.url)
 
@@ -14933,6 +16167,8 @@ def _paypal_browser_authorize(
             _log("      [B6] 等待授权页面 ...")
             for wait_i in range(30):
                 cur = page.url
+                if "paypal.com" in cur and _paypal_security_challenge_blocked():
+                    return _restart_paypal_agreement_browser("paypal_security_challenge_blocked")
                 if "/webapps/hermes" in cur or "checkoutweb" in cur:
                     _log(f"      [B6] 到达授权页: {cur[:80]}")
                     break

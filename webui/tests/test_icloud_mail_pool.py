@@ -63,6 +63,25 @@ def test_mail_provider_releases_icloud_email_to_fresh_pool_on_failure(tmp_path, 
     assert _read_lines(fresh) == ["fresh@icloud.com", "next@icloud.com"]
 
 
+def test_mail_provider_marks_icloud_email_registered_when_user_already_exists(tmp_path, monkeypatch):
+    mail_provider = _load_mail_provider()
+    x7_root = tmp_path / "X7"
+    fresh = _seed_x7_pool(x7_root, ["fresh@icloud.com", "next@icloud.com"])
+    monkeypatch.setenv("WEBUI_EMAIL_OTP_SOURCE", "icloud")
+    monkeypatch.setenv("X7_ICLOUD_PROJECT_ROOT", str(x7_root))
+
+    provider = mail_provider.MailProvider("")
+    provider.create_mailbox()
+    provider.mark_registration_result(
+        "fresh@icloud.com",
+        success=False,
+        error='创建账户失败: 400 - {"error":{"code":"user_already_exists"}}',
+    )
+
+    assert _read_lines(fresh) == ["next@icloud.com"]
+    assert _read_lines(x7_root / "成功获取凭证" / "accounts已注册邮箱.txt") == ["fresh@icloud.com"]
+
+
 def test_mark_icloud_email_registered_moves_it_to_registered_file(tmp_path, monkeypatch):
     mail_provider = _load_mail_provider()
     x7_root = tmp_path / "X7"

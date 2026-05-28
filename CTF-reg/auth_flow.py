@@ -45,6 +45,7 @@ class AuthResult:
         self.id_token: str = ""
         self.refresh_token: str = ""
         self.cookie_header: str = ""
+        self.workspace_id: str = ""
         self.signup_method: str = "email"
         self.account_identifier_type: str = "email"
         self.account_identifier: str = ""
@@ -70,6 +71,7 @@ class AuthResult:
             "id_token": self.id_token,
             "refresh_token": self.refresh_token,
             "cookie_header": self.cookie_header,
+            "workspace_id": self.workspace_id,
             "signup_method": self.signup_method,
             "account_identifier_type": self.account_identifier_type,
             "account_identifier": self.account_identifier,
@@ -123,6 +125,12 @@ class AuthFlow:
         self._phone_protocol_browser_mode = False
         if self._trace_dump_enabled:
             self._init_trace_dump()
+
+    def _remember_workspace_id(self, workspace_id: str) -> str:
+        workspace_id = str(workspace_id or "").strip()
+        if workspace_id:
+            self.result.workspace_id = workspace_id
+        return workspace_id
 
     def _init_trace_dump(self) -> None:
         """Initialize the optional jsonl HTTP trace before any auth request runs."""
@@ -512,6 +520,40 @@ class AuthFlow:
         )
 
     @staticmethod
+    def _is_user_already_exists_error(exc: Exception) -> bool:
+        """Detect create-account responses that actually hand us back to login."""
+        msg = str(exc).lower()
+        return (
+            "user_already_exists" in msg
+            or "account already exists for this email" in msg
+            or "please login instead" in msg
+        )
+
+    @staticmethod
+    def _extract_redirect_uri_from_error(exc: Exception) -> str:
+        """Pull redirect_uri out of an OpenAI JSON error embedded in exception text."""
+        text = str(exc or "")
+        for match in re.finditer(r"\{", text):
+            snippet = text[match.start():]
+            try:
+                payload = json.loads(snippet)
+            except Exception:
+                continue
+            if isinstance(payload, dict):
+                err = payload.get("error") if isinstance(payload.get("error"), dict) else payload
+                redirect_uri = (err.get("redirect_uri", "") or "") if isinstance(err, dict) else ""
+                if redirect_uri:
+                    return str(redirect_uri).strip()
+        matched = re.search(r'"redirect_uri"\s*:\s*"([^"]+)"', text)
+        if matched:
+            return matched.group(1).strip()
+        if AuthFlow._is_user_already_exists_error(exc):
+            # Truncated pretty-printed errors can cut redirect_uri mid-string;
+            # the login_with endpoint is the stable fallback OpenAI provides.
+            return "https://chatgpt.com/auth/login_with?callback_path=/"
+        return ""
+
+    @staticmethod
     def _is_identity_provider_mismatch_error(exc: Exception) -> bool:
         """识别账号注册方式与当前登录方式不一致的 OpenAI auth 错误。"""
         msg = str(exc).lower()
@@ -814,7 +856,9 @@ class AuthFlow:
                     or ("/consent" in current)
                 )
                 if is_workspace_like:
-                    workspace_id = self._extract_workspace_id() or self._extract_workspace_id_from_html(resp.text or "")
+                    workspace_id = self._remember_workspace_id(
+                        self._extract_workspace_id() or self._extract_workspace_id_from_html(resp.text or "")
+                    )
                     if workspace_id:
                         next_url = self._workspace_select(workspace_id)
                         if next_url:
@@ -1128,6 +1172,14 @@ class AuthFlow:
         try:
             return self._normalize_continue_url(self.create_account())
         except Exception as e:
+            if stage.startswith("协议登录") and self._is_user_already_exists_error(e):
+                # Existing-account login can be bounced to about-you even when
+                # the account already exists; in that case OpenAI returns a
+                # login_with redirect_uri instead of accepting create_account.
+                redirect_uri = self._extract_redirect_uri_from_error(e)
+                if redirect_uri:
+                    logger.info("%s about-you 已存在账号，改走登录 redirect_uri", stage)
+                    return self._normalize_continue_url(redirect_uri)
             if self._is_identity_provider_mismatch_error(e):
                 # 当前账号的注册方式与密码链路不匹配，继续跑只会重复 add-phone。
                 self._codex_about_you_terminal_error = "identity_provider_mismatch"
@@ -1163,8 +1215,9 @@ class AuthFlow:
 
     def _raise_registration_about_you_failure(self, exc: Exception, *, stage: str) -> None:
         """Stop registration instead of saving an account whose about-you step failed."""
-        logger.error("%s about-you/create_account 未完成，停止保存该账号: %s", stage, exc)
-        raise RuntimeError(f"{stage} about-you 未完成，停止保存该账号") from exc
+        reason = str(exc)
+        logger.error("%s about-you/create_account 未完成，停止保存该账号: %s", stage, reason)
+        raise RuntimeError(f"{stage} about-you 未完成，停止保存该账号: {reason}") from exc
 
     def _commit_add_phone_verification_success_if_needed(self) -> None:
         """Notify card.py that add-phone can be counted after the OAuth chain really succeeds."""
@@ -1502,7 +1555,7 @@ class AuthFlow:
             return callback_url, final_url
 
         # 若 consent 页面没有自动推进，直接用 cookie 中的 workspace_id 再抢一次。
-        workspace_id = self._extract_workspace_id()
+        workspace_id = self._remember_workspace_id(self._extract_workspace_id())
         if not workspace_id:
             return callback_url, final_url
         next_url = self._workspace_select(workspace_id)
@@ -2575,14 +2628,14 @@ class AuthFlow:
         if resp.status_code != 200:
             body = (resp.text or "")[:500]
             logger.error("创建账户失败: http=%s body=%s", resp.status_code, body)
-            raise RuntimeError(f"创建账户失败: {resp.status_code} - {body[:260]}")
+            raise RuntimeError(f"创建账户失败: {resp.status_code} - {body}")
         data = resp.json()
         continue_url = data.get("continue_url", "")
         self._sniff_login_verifier(continue_url, "create_account_continue_url")
 
         # 尝试 workspace select
         if not continue_url:
-            workspace_id = self._extract_workspace_id()
+            workspace_id = self._remember_workspace_id(self._extract_workspace_id())
             if workspace_id:
                 continue_url = self._workspace_select(workspace_id)
 
@@ -2609,14 +2662,14 @@ class AuthFlow:
                         continue
                     wid = (decoded.get("workspace_id", "") or "").strip()
                     if wid:
-                        return wid
+                        return self._remember_workspace_id(wid)
                     workspaces = decoded.get("workspaces", [])
                     if isinstance(workspaces, list):
                         for it in workspaces:
                             if isinstance(it, dict):
                                 wid = (it.get("id", "") or "").strip()
                                 if wid:
-                                    return wid
+                                    return self._remember_workspace_id(wid)
         except Exception:
             pass
         return ""
@@ -2646,7 +2699,9 @@ class AuthFlow:
         if out.startswith("/"):
             out = urljoin("https://auth.openai.com", out)
         if "/workspace" in out:
-            workspace_id = self._extract_workspace_id() or self._extract_query_first(out, ["workspace_id", "id"])
+            workspace_id = self._remember_workspace_id(
+                self._extract_workspace_id() or self._extract_query_first(out, ["workspace_id", "id"])
+            )
             if workspace_id:
                 logger.info("检测到 workspace 页面，尝试 workspace/select: workspace_id=%s", workspace_id)
                 next_url = self._workspace_select(workspace_id)
@@ -2700,7 +2755,9 @@ class AuthFlow:
 
             # workspace 页面常见为 200，需要主动调 workspace/select 获取下一跳
             if "/workspace" in current_url and resp.status_code == 200:
-                workspace_id = self._extract_workspace_id() or self._extract_workspace_id_from_html(resp.text or "")
+                workspace_id = self._remember_workspace_id(
+                    self._extract_workspace_id() or self._extract_workspace_id_from_html(resp.text or "")
+                )
                 if workspace_id:
                     logger.info("workspace 页面提取到 workspace_id=%s，尝试继续授权", workspace_id)
                     next_url = self._workspace_select(workspace_id)
@@ -4155,34 +4212,50 @@ class AuthFlow:
             os.getenv("LOCALAUTH_EXISTING_LOGIN_USE_LOGIN_HINT", "1")
         ).lower() in ("1", "true", "yes", "on")
 
+        def _drive_login_email_verification_state(sentinel_token: str, trace_step: str) -> tuple[str, str, str]:
+            """Drive the current login auth state to password or email-OTP verification."""
+            login_step_inner = self.authorize_continue(
+                email=email,
+                sentinel_token=sentinel_token,
+                screen_hint="login",
+                referer="https://auth.openai.com/log-in",
+                trace_step=trace_step,
+            )
+            page_type_inner = (self._extract_page_type(login_step_inner) or "").lower()
+            continue_url_inner = self._normalize_continue_url(
+                self._extract_continue_url_from_step(login_step_inner)
+            )
+            page_inner = (login_step_inner.get("page") or {}) if isinstance(login_step_inner, dict) else {}
+            payload_inner = (page_inner.get("payload") or {}) if isinstance(page_inner, dict) else {}
+            mode_inner = (payload_inner.get("email_verification_mode", "") or "").lower()
+            self._existing_page_type = page_type_inner
+            self._existing_email_verification_mode = mode_inner
+            if page_type_inner == "login_password" or "/log-in/password" in (continue_url_inner or ""):
+                logger.info("登录分支: login_password -> password/verify")
+                login_resp_inner = self.login_password_verify(login_password)
+                page_type_inner = (self._extract_page_type(login_resp_inner) or "").lower()
+                continue_url_inner = self._normalize_continue_url(
+                    self._extract_continue_url_from_step(login_resp_inner)
+                )
+            return page_type_inner, continue_url_inner, mode_inner
+
+        def _restart_login_email_verification_state(trace_step: str) -> tuple[str, str, str]:
+            """Start a new login auth state after a wrong OTP consumes the old state."""
+            nonlocal auth_url
+            csrf_token_inner = self.get_csrf_token()
+            auth_url = self.get_auth_url(csrf_token_inner)
+            device_id_inner = self.auth_oauth_init(auth_url)
+            sentinel_inner = self.get_sentinel_token(device_id_inner)
+            return _drive_login_email_verification_state(sentinel_inner, trace_step)
+
         if prefer_login_screen_first:
             try:
                 logger.info("已有账号协议登录：优先走 login screen_hint 探测 password/otp 分支")
-                login_step = self.authorize_continue(
-                    email=email,
-                    sentinel_token=sentinel,
-                    screen_hint="login",
-                    referer="https://auth.openai.com/log-in",
-                    trace_step="authorize_continue_login_protocol",
+                page_type, continue_url, mode = _drive_login_email_verification_state(
+                    sentinel,
+                    "authorize_continue_login_protocol"
                 )
-                page_type = (self._extract_page_type(login_step) or "").lower()
-                continue_url = self._normalize_continue_url(
-                    self._extract_continue_url_from_step(login_step)
-                )
-                page = (login_step.get("page") or {}) if isinstance(login_step, dict) else {}
-                payload = (page.get("payload") or {}) if isinstance(page, dict) else {}
-                mode = (payload.get("email_verification_mode", "") or "").lower()
-                self._existing_page_type = page_type
-                self._existing_email_verification_mode = mode
-
-                if page_type == "login_password" or "/log-in/password" in (continue_url or ""):
-                    logger.info("登录分支: login_password -> password/verify")
-                    login_resp = self.login_password_verify(login_password)
-                    page_type = (self._extract_page_type(login_resp) or "").lower()
-                    continue_url = self._normalize_continue_url(
-                        self._extract_continue_url_from_step(login_resp)
-                    )
-                elif page_type == "email_otp_verification" or "/email-verification" in (continue_url or ""):
+                if page_type == "email_otp_verification" or "/email-verification" in (continue_url or ""):
                     logger.info("登录分支: email_otp_verification")
                 else:
                     logger.info(
@@ -4217,6 +4290,7 @@ class AuthFlow:
             page_type = (page_type or self._existing_page_type or "").lower()
             mode = (mode or self._existing_email_verification_mode or "").lower()
 
+        refresh_only_mode = self._env_flag("OAUTH_REFRESH_ONLY", "0")
         if not continue_url or "/email-verification" in continue_url:
             # 仍需 OTP：优先 resend 获取新码
             otp_sent_at = time.time()
@@ -4238,10 +4312,16 @@ class AuthFlow:
                 self.fetch_client_auth_session_dump("post_verify_otp_protocol")
             except RuntimeError as e:
                 if any(code in str(e) for code in ("401", "409")):
-                    logger.warning(f"OTP 首次验证失败，重发重试: {e}")
+                    logger.warning(f"OTP 首次验证失败，重启登录态后重试: {e}")
                     ignored_codes.add(str(otp_code).strip())
+                    try:
+                        page_type, continue_url, mode = _restart_login_email_verification_state(
+                            "authorize_continue_login_protocol_retry"
+                        )
+                    except Exception as retry_state_error:
+                        logger.warning(f"重启已有账号登录态失败，回退原 resend 重试: {retry_state_error}")
                     otp_sent_at = time.time()
-                    if not self.kickoff_otp_delivery("protocol_verify_retry"):
+                    if not self.kickoff_otp_delivery("protocol_need_otp_restart"):
                         self.send_otp("https://auth.openai.com/email-verification")
                     otp_code = mail_provider.wait_for_otp(
                         email,
@@ -4256,13 +4336,18 @@ class AuthFlow:
             continue_url = self._extract_continue_url_from_step(otp_resp)
             continue_url = self._normalize_continue_url(continue_url)
             if self._is_add_phone_state(page_type=self._extract_page_type(otp_resp), continue_url=continue_url):
-                # 若纯协议侧没有手机号能力，不能继续拿 add-phone URL 做 token exchange。
-                # 这里先给 Codex OAuth 抢救一次；失败后抛出给 card.py 浏览器/usms8 兜底。
+                # Existing-account recovery must not force Codex RT here: accounts
+                # without add-phone cannot finish that Codex chain, while the
+                # ChatGPT web callback can still provide session/access tokens.
                 handled_continue = self._normalize_continue_url(
                     self._handle_add_phone_verification(continue_url=continue_url)
                 )
                 if self._is_add_phone_state(page_type="", continue_url=handled_continue):
-                    if (not self.result.refresh_token) and self._env_flag("OAUTH_CODEX_RT_BEFORE_CALLBACK", "1"):
+                    if (
+                        refresh_only_mode
+                        and (not self.result.refresh_token)
+                        and self._env_flag("OAUTH_CODEX_RT_BEFORE_CALLBACK", "1")
+                    ):
                         self.oauth_codex_rt_exchange(mail_provider=mail_provider)
                     if self.result.refresh_token or self.result.access_token:
                         continue_url = ""
@@ -4282,11 +4367,14 @@ class AuthFlow:
         if not continue_url:
             continue_url = self._reauthorize_for_session(auth_url) or ""
 
-        refresh_only_mode = self._env_flag("OAUTH_REFRESH_ONLY", "0")
         callback_url = ""
         if continue_url:
             continue_url = self._normalize_continue_url(continue_url)
-            if (not self.result.refresh_token) and self._env_flag("OAUTH_CODEX_RT_BEFORE_CALLBACK", "1"):
+            if (
+                refresh_only_mode
+                and (not self.result.refresh_token)
+                and self._env_flag("OAUTH_CODEX_RT_BEFORE_CALLBACK", "1")
+            ):
                 self.oauth_codex_rt_exchange(mail_provider=mail_provider)
             pre_exchange = self._env_flag("OAUTH_EXCHANGE_BEFORE_CALLBACK", "0")
             if pre_exchange and self._allow_generic_oauth_token_exchange(refresh_only_mode):
@@ -4315,9 +4403,17 @@ class AuthFlow:
             self.fetch_client_auth_session_dump("pre_oauth_exchange_protocol")
             if self._allow_generic_oauth_token_exchange(refresh_only_mode):
                 self.oauth_token_exchange(callback_url or "", continue_url or "")
-            if (not self.result.refresh_token) and self._env_flag("OAUTH_CODEX_RT_EXCHANGE", "1"):
+            if (
+                refresh_only_mode
+                and (not self.result.refresh_token)
+                and self._env_flag("OAUTH_CODEX_RT_EXCHANGE", "1")
+            ):
                 self.oauth_codex_rt_exchange(mail_provider=mail_provider, force_retry=True)
-            if (not self.result.refresh_token) and self._env_flag("OAUTH_SECONDARY_AUTHORIZE_EXCHANGE", "0"):
+            if (
+                refresh_only_mode
+                and (not self.result.refresh_token)
+                and self._env_flag("OAUTH_SECONDARY_AUTHORIZE_EXCHANGE", "0")
+            ):
                 self.oauth_secondary_authorize_exchange()
             if not refresh_only_mode:
                 self._consume_chatgpt_callback_for_session_if_needed(

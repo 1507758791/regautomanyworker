@@ -88,6 +88,18 @@ def test_registered_account_preserves_phone_identity(db):
     assert row["bound_email"] == "bound@hotmail.com"
 
 
+def test_registered_account_persists_workspace_id(db):
+    db.add_registered_account({
+        "email": "workspace@example.com",
+        "session_token": "sess",
+        "workspace_id": "ws-stored-123",
+    })
+
+    row = db.find_latest_registered_account("workspace@example.com")
+
+    assert row["workspace_id"] == "ws-stored-123"
+
+
 def test_update_registered_account_bound_phone_for_email_account(db):
     db.add_registered_account({
         "email": "bound-phone@example.com",
@@ -128,6 +140,21 @@ def test_update_latest_registered_account_auth_tokens_preserves_refresh_token(db
     assert updated["cookie_header"] == "oai-did=new-device"
     assert updated["refresh_token"] == "rt-existing"
     assert len(db.iter_registered_accounts()) == 1
+
+
+def test_update_latest_registered_account_auth_tokens_updates_workspace_id(db):
+    db.add_registered_account({
+        "email": "workspace-auth@example.com",
+        "session_token": "old-session",
+    })
+
+    row_id = db.update_latest_registered_account_auth_tokens("workspace-auth@example.com", {
+        "access_token": "new-access",
+        "workspace_id": "ws-auth-456",
+    }, "email")
+
+    updated = db.get_registered_account(row_id)
+    assert updated["workspace_id"] == "ws-auth-456"
 
 
 def test_upsert_external_registered_email_refresh_token_inserts_new_account(db):

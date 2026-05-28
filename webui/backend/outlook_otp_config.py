@@ -87,6 +87,37 @@ def parse_accounts_text(text: str) -> list[dict[str, Any]]:
     return accounts
 
 
+def _account_identity(account: dict[str, Any]) -> tuple[str, str, str]:
+    """Identify a mailbox row by the credential tuple entered in the wizard."""
+    return (
+        _text(account.get("email")).lower(),
+        _text(account.get("client_id")),
+        _text(account.get("refresh_token")),
+    )
+
+
+def _merge_preserved_account_states(accounts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep consumed mailbox rows consumed when the wizard re-syncs unchanged text."""
+    existing = {
+        _account_identity(account): account
+        for account in load_state().get("accounts", [])
+        if isinstance(account, dict)
+    }
+    for account in accounts:
+        old = existing.get(_account_identity(account))
+        if not old:
+            continue
+        old_status = _text(old.get("status")).lower()
+        if old_status not in {USED, FAILED}:
+            continue
+        account["status"] = old_status
+        account["attempts"] = max(int(old.get("attempts") or 0), int(account.get("attempts") or 0))
+        account["last_error"] = _text(old.get("last_error"))
+        if old.get("updated_at"):
+            account["updated_at"] = float(old.get("updated_at") or 0)
+    return accounts
+
+
 def _normalize_state(state: dict[str, Any] | None) -> dict[str, Any]:
     """Normalize persisted state so all callers see the same schema."""
     if not isinstance(state, dict):
@@ -118,7 +149,7 @@ def save_state(state: dict[str, Any]) -> dict[str, Any]:
 
 def save_accounts_text(text: str, *, enabled: bool = True) -> dict[str, Any]:
     """Replace the Outlook pool with parsed rows from the wizard textarea."""
-    accounts = parse_accounts_text(text)
+    accounts = _merge_preserved_account_states(parse_accounts_text(text)) if enabled else parse_accounts_text(text)
     return save_state(
         {
             "source": SOURCE_OUTLOOK if enabled else SOURCE_CF_KV,
@@ -255,6 +286,8 @@ def _is_permanent_account_failure(error: str) -> bool:
             "account_deactivated",
             "deleted or deactivated",
             "do not have an account",
+            "user_already_exists",
+            "account already exists for this email",
             "account deactivated",
             "account disabled",
             "account suspended",

@@ -338,6 +338,36 @@ def test_herosms_provider_pauses_after_ssl_acquire_failure(monkeypatch):
     assert sleeps == [60]
 
 
+def test_herosms_provider_keeps_configured_price_limit_hard(monkeypatch):
+    herosms = _load_reg_module("herosms_provider_price_limit_test", "herosms_provider.py")
+    calls = []
+
+    cfg = types.SimpleNamespace(
+        api_key="hero-key",
+        country_id=73,
+        country_label="Brazil",
+        max_price=0.025,
+        preferred_price=0.025,
+        activation_retry_rounds=1,
+    )
+    provider = herosms.HeroSmsProvider(cfg)
+
+    def fake_request(action, **params):
+        calls.append((action, params))
+        if "maxPrice" not in params:
+            return "ACCESS_NUMBER:expensive:+5511999999999"
+        return "NO_NUMBERS"
+
+    monkeypatch.setattr(provider, "request", fake_request)
+
+    with pytest.raises(RuntimeError, match="HeroSMS 暂无可用号码"):
+        provider.acquire_number()
+
+    assert [action for action, _params in calls] == ["getNumber", "getNumberV2"]
+    assert all(params.get("maxPrice") == 0.025 for _action, params in calls)
+    assert all(params.get("fixedPrice") == "true" for _action, params in calls)
+
+
 def test_phone_signup_acquires_sms_before_creating_mailbox(monkeypatch):
     browser_register = _load_reg_module("browser_register_phone_order_test", "browser_register.py")
 

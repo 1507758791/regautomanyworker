@@ -360,15 +360,16 @@ class HeroSmsProvider:
         blocked = blocked_country_ids or set()
         candidates = [c for c in self.country_candidates() if c["id"] not in blocked] or self.country_candidates()
         last_error = ""
-        price_candidates = [
-            self.preferred_price,
-            self.max_price,
-            None,
-        ]
         prices = []
-        for value in price_candidates:
+        for value in (self.preferred_price, self.max_price):
+            if value is None:
+                continue
+            if self.max_price is not None and value > self.max_price:
+                continue
             if value not in prices:
                 prices.append(value)
+        if not prices and self.preferred_price is None and self.max_price is None:
+            prices.append(None)
 
         for round_index in range(self.activation_retry_rounds):
             for country in candidates:

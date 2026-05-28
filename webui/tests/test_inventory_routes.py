@@ -526,3 +526,168 @@ def test_export_credentials_uses_stored_access_token_when_refresh_token_missing(
         "chatgpt_account_id": "acct-stored-access",
         "id_token": id_token,
     }
+
+
+def test_export_credentials_falls_back_to_stored_workspace_id_when_token_claim_missing(client, monkeypatch):
+    _login(client)
+    db = get_db()
+    db.clear_runtime_data()
+    import webui.backend.routes.inventory as inventory_route
+
+    access_token = _fake_jwt({
+        "exp": 1893456000,
+        "https://api.openai.com/auth": {"user_id": "user-123"},
+    })
+    id_token = _fake_jwt({
+        "exp": 1893456001,
+        "organizations": [{"id": "org-personal", "is_default": True}],
+    })
+    db.add_registered_account({
+        "email": "workspace-fallback@example.com",
+        "access_token": access_token,
+        "id_token": id_token,
+        "workspace_id": "ws-fallback-123",
+    })
+
+    def fail_exchange(refresh_token):
+        raise AssertionError("access-token-only exports must not exchange refresh_token")
+
+    monkeypatch.setattr(inventory_route, "_exchange_refresh_token_for_export", fail_exchange, raising=False)
+
+    r = client.post("/api/inventory/accounts/export-credentials", json={"ids": []})
+
+    assert r.status_code == 200
+    assert r.headers["x-export-count"] == "1"
+    item = json.loads(r.text.strip())
+    assert item == {
+        "email": "workspace-fallback@example.com",
+        "refresh_token": "",
+        "access_token": access_token,
+        "expires_at": "2030-01-01T00:00:00Z",
+        "chatgpt_account_id": "ws-fallback-123",
+        "id_token": id_token,
+    }
+
+
+def test_export_credentials_fetches_and_persists_workspace_id_when_token_claim_missing(client, monkeypatch):
+    _login(client)
+    db = get_db()
+    db.clear_runtime_data()
+    import webui.backend.routes.inventory as inventory_route
+
+    access_token = _fake_jwt({
+        "exp": 1893456000,
+        "https://api.openai.com/auth": {"user_id": "user-123"},
+    })
+    db.add_registered_account({
+        "email": "missing-workspace@example.com",
+        "access_token": access_token,
+    })
+
+    def fake_fetch(access):
+        assert access == access_token
+        return "acct-from-me"
+
+    monkeypatch.setattr(inventory_route, "_fetch_account_id_with_bearer", fake_fetch, raising=False)
+
+    r = client.post("/api/inventory/accounts/export-credentials", json={"ids": []})
+
+    assert r.status_code == 200
+    item = json.loads(r.text.strip())
+    assert item["chatgpt_account_id"] == "acct-from-me"
+    assert db.find_latest_registered_account("missing-workspace@example.com")["workspace_id"] == "acct-from-me"
+
+
+def test_export_credentials_falls_back_to_stored_access_when_refresh_exchange_fails(client, monkeypatch):
+    _login(client)
+    db = get_db()
+    db.clear_runtime_data()
+    import webui.backend.routes.inventory as inventory_route
+
+    access_token = _fake_jwt({
+        "exp": 1893456000,
+        "https://api.openai.com/auth": {"user_id": "user-123"},
+    })
+    db.add_registered_account({
+        "email": "rt-fails-access-current@example.com",
+        "access_token": access_token,
+        "refresh_token": "rt-stored",
+    })
+
+    def fail_exchange(refresh_token):
+        assert refresh_token == "rt-stored"
+        raise RuntimeError("refresh_token 交换失败")
+
+    monkeypatch.setattr(inventory_route, "_exchange_refresh_token_for_export", fail_exchange, raising=False)
+    monkeypatch.setattr(inventory_route, "_fetch_account_id_with_bearer", lambda access: "acct-fallback", raising=False)
+
+    r = client.post("/api/inventory/accounts/export-credentials", json={"ids": []})
+
+    assert r.status_code == 200
+    assert r.headers["x-export-count"] == "1"
+    item = json.loads(r.text.strip())
+    assert item["email"] == "rt-fails-access-current@example.com"
+    assert item["refresh_token"] == "rt-stored"
+    assert item["access_token"] == access_token
+    assert item["chatgpt_account_id"] == "acct-fallback"
+
+
+def test_export_credentials_fetches_workspace_id_with_cookie_when_bearer_fails(client, monkeypatch):
+    _login(client)
+    db = get_db()
+    db.clear_runtime_data()
+    import webui.backend.routes.inventory as inventory_route
+
+    access_token = _fake_jwt({
+        "exp": 1893456000,
+        "https://api.openai.com/auth": {"user_id": "user-123"},
+    })
+    db.add_registered_account({
+        "email": "cookie-fallback@example.com",
+        "access_token": access_token,
+        "session_token": "sess-cookie",
+        "cookie_header": "cookie=value",
+    })
+
+    monkeypatch.setattr(
+        inventory_route,
+        "_fetch_account_id_with_bearer",
+        lambda _access: (_ for _ in ()).throw(RuntimeError("bearer failed")),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        inventory_route,
+        "_fetch_account_id_with_cookie",
+        lambda account: "acct-cookie",
+        raising=False,
+    )
+
+    r = client.post("/api/inventory/accounts/export-credentials", json={"ids": []})
+
+    assert r.status_code == 200
+    item = json.loads(r.text.strip())
+    assert item["chatgpt_account_id"] == "acct-cookie"
+
+
+def test_export_credentials_reports_last_failure_when_all_rows_skip(client, monkeypatch):
+    _login(client)
+    db = get_db()
+    db.clear_runtime_data()
+    import webui.backend.routes.inventory as inventory_route
+
+    db.add_registered_account({
+        "email": "all-fail@example.com",
+        "refresh_token": "rt-bad",
+    })
+
+    monkeypatch.setattr(
+        inventory_route,
+        "_exchange_refresh_token_for_export",
+        lambda _rt: (_ for _ in ()).throw(RuntimeError("rt exchange exploded")),
+        raising=False,
+    )
+
+    r = client.post("/api/inventory/accounts/export-credentials", json={"ids": []})
+
+    assert r.status_code == 400
+    assert "rt exchange exploded" in r.json()["detail"]

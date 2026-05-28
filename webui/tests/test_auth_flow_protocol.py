@@ -70,6 +70,7 @@ def test_auth_result_serializes_phone_identity_fields():
     result.phone_activation_id = "act-1"
     result.phone_country_id = "16"
     result.phone_country_label = "United Kingdom"
+    result.workspace_id = "ws-123"
 
     data = result.to_dict()
 
@@ -81,6 +82,7 @@ def test_auth_result_serializes_phone_identity_fields():
     assert data["phone_activation_id"] == "act-1"
     assert data["phone_country_id"] == "16"
     assert data["phone_country_label"] == "United Kingdom"
+    assert data["workspace_id"] == "ws-123"
 
 
 def test_run_register_dispatches_phone_protocol_signup(monkeypatch):
@@ -1956,6 +1958,141 @@ def test_protocol_login_completes_about_you_after_add_phone_before_redirect(monk
     ]
 
 
+def test_protocol_login_uses_redirect_uri_when_about_you_reports_existing_account(monkeypatch):
+    auth_flow = _load_auth_flow_module("auth_flow_protocol_about_you_existing_redirect_test")
+    flow = _make_flow(auth_flow)
+    calls = []
+
+    monkeypatch.setenv("OAUTH_CODEX_RT_BEFORE_CALLBACK", "0")
+    monkeypatch.setenv("OAUTH_CODEX_RT_EXCHANGE", "0")
+    monkeypatch.delenv("OAUTH_REFRESH_ONLY", raising=False)
+    monkeypatch.setattr(flow, "check_proxy", lambda: True)
+    monkeypatch.setattr(flow, "get_csrf_token", lambda: "csrf")
+    monkeypatch.setattr(flow, "get_auth_url", lambda _csrf: "https://auth.openai.com/oauth/authorize")
+    monkeypatch.setattr(flow, "auth_oauth_init", lambda _auth_url: "device-fixed")
+    monkeypatch.setattr(flow, "get_sentinel_token", lambda _device_id: "sentinel")
+    monkeypatch.setattr(flow, "kickoff_otp_delivery", lambda _mode: True)
+    monkeypatch.setattr(flow, "fetch_client_auth_session_dump", lambda _stage="": {})
+
+    def authorize_continue(**_kwargs):
+        return {
+            "page": {
+                "type": "email_otp_verification",
+                "payload": {"email_verification_mode": "passwordless_login"},
+            },
+            "continue_url": "https://auth.openai.com/email-verification",
+        }
+
+    def verify_otp(_code):
+        return {
+            "page": {"type": "about_you"},
+            "continue_url": "https://auth.openai.com/about-you",
+        }
+
+    def create_account():
+        calls.append(("create_account",))
+        raise RuntimeError(
+            '创建账户失败: 400 - {"error":{"message":"An account already exists for this email address, '
+            'please login instead.","code":"user_already_exists","redirect_uri":"https://chatgpt.com/auth/login_with?callback"}}'
+        )
+
+    def follow_redirect_chain(url):
+        calls.append(("follow", url))
+        assert url == "https://chatgpt.com/auth/login_with?callback"
+        return (
+            "https://chatgpt.com/api/auth/callback/openai?code=chatgpt-code&state=web-state",
+            "https://chatgpt.com/api/auth/callback/openai?code=chatgpt-code&state=web-state",
+        )
+
+    def get_auth_session():
+        flow.result.session_token = "session-existing"
+        flow.result.access_token = "access-existing"
+        return "session-existing", "access-existing"
+
+    monkeypatch.setattr(flow, "authorize_continue", authorize_continue)
+    monkeypatch.setattr(flow, "verify_otp", verify_otp)
+    monkeypatch.setattr(flow, "create_account", create_account)
+    monkeypatch.setattr(flow, "follow_redirect_chain", follow_redirect_chain)
+    monkeypatch.setattr(flow, "get_auth_session", get_auth_session)
+    monkeypatch.setattr(flow, "oauth_token_exchange", lambda *_args, **_kwargs: False)
+
+    mail = types.SimpleNamespace(wait_for_otp=lambda email, timeout=0, issued_after=0: "123456")
+
+    result = flow.run_protocol_login(mail, "user@example.com", password="")
+
+    assert result.access_token == "access-existing"
+    assert calls == [
+        ("create_account",),
+        ("follow", "https://chatgpt.com/auth/login_with?callback"),
+    ]
+
+
+def test_protocol_login_falls_back_when_existing_account_redirect_uri_is_truncated(monkeypatch):
+    auth_flow = _load_auth_flow_module("auth_flow_protocol_about_you_truncated_redirect_test")
+    flow = _make_flow(auth_flow)
+    calls = []
+
+    monkeypatch.setenv("OAUTH_CODEX_RT_BEFORE_CALLBACK", "0")
+    monkeypatch.setenv("OAUTH_CODEX_RT_EXCHANGE", "0")
+    monkeypatch.delenv("OAUTH_REFRESH_ONLY", raising=False)
+    monkeypatch.setattr(flow, "check_proxy", lambda: True)
+    monkeypatch.setattr(flow, "get_csrf_token", lambda: "csrf")
+    monkeypatch.setattr(flow, "get_auth_url", lambda _csrf: "https://auth.openai.com/oauth/authorize")
+    monkeypatch.setattr(flow, "auth_oauth_init", lambda _auth_url: "device-fixed")
+    monkeypatch.setattr(flow, "get_sentinel_token", lambda _device_id: "sentinel")
+    monkeypatch.setattr(flow, "kickoff_otp_delivery", lambda _mode: True)
+    monkeypatch.setattr(flow, "fetch_client_auth_session_dump", lambda _stage="": {})
+    monkeypatch.setattr(
+        flow,
+        "authorize_continue",
+        lambda **_kwargs: {
+            "page": {"type": "email_otp_verification", "payload": {"email_verification_mode": "passwordless_login"}},
+            "continue_url": "https://auth.openai.com/email-verification",
+        },
+    )
+    monkeypatch.setattr(
+        flow,
+        "verify_otp",
+        lambda _code: {"page": {"type": "about_you"}, "continue_url": "https://auth.openai.com/about-you"},
+    )
+
+    def create_account():
+        calls.append(("create_account",))
+        raise RuntimeError(
+            '创建账户失败: 400 - { "error": { "message": "An account already exists for this email address, '
+            'please login instead.", "code": "user_already_exists", "redirect_uri": "https://chatgpt.com/auth/login_with?callbac'
+        )
+
+    def follow_redirect_chain(url):
+        calls.append(("follow", url))
+        assert url == "https://chatgpt.com/auth/login_with?callback_path=/"
+        return (
+            "https://chatgpt.com/api/auth/callback/openai?code=chatgpt-code&state=web-state",
+            "https://chatgpt.com/api/auth/callback/openai?code=chatgpt-code&state=web-state",
+        )
+
+    monkeypatch.setattr(flow, "create_account", create_account)
+    monkeypatch.setattr(flow, "follow_redirect_chain", follow_redirect_chain)
+
+    def get_auth_session():
+        flow.result.session_token = "session-existing"
+        flow.result.access_token = "access-existing"
+        return "session-existing", "access-existing"
+
+    monkeypatch.setattr(flow, "get_auth_session", get_auth_session)
+    monkeypatch.setattr(flow, "oauth_token_exchange", lambda *_args, **_kwargs: False)
+
+    mail = types.SimpleNamespace(wait_for_otp=lambda email, timeout=0, issued_after=0: "123456")
+
+    result = flow.run_protocol_login(mail, "user@example.com", password="")
+
+    assert result.is_valid()
+    assert calls == [
+        ("create_account",),
+        ("follow", "https://chatgpt.com/auth/login_with?callback_path=/"),
+    ]
+
+
 def test_protocol_login_fallback_send_otp_uses_email_verification_referer(monkeypatch):
     auth_flow = _load_auth_flow_module("auth_flow_protocol_fallback_send_test")
     flow = _make_flow(auth_flow)
@@ -2046,10 +2183,65 @@ def test_protocol_login_retries_wrong_otp_with_ignored_code(monkeypatch):
         ("kickoff", "protocol_need_otp"),
         ("wait", "user@example.com", ()),
         ("verify", "111111"),
-        ("kickoff", "protocol_verify_retry"),
+        ("kickoff", "protocol_need_otp_restart"),
         ("wait", "user@example.com", ("111111",)),
         ("verify", "222222"),
     ]
+
+
+def test_protocol_login_restarts_login_state_after_wrong_otp(monkeypatch):
+    auth_flow = _load_auth_flow_module("auth_flow_protocol_wrong_otp_restart_test")
+    flow = _make_flow(auth_flow)
+    calls = []
+
+    monkeypatch.setenv("OAUTH_REFRESH_ONLY", "1")
+    monkeypatch.setattr(flow, "check_proxy", lambda: True)
+    monkeypatch.setattr(flow, "get_csrf_token", lambda: calls.append(("csrf",)) or "csrf")
+    monkeypatch.setattr(flow, "get_auth_url", lambda _csrf: calls.append(("auth_url",)) or "https://auth.openai.com/oauth/authorize")
+    monkeypatch.setattr(flow, "auth_oauth_init", lambda _auth_url: calls.append(("oauth_init",)) or "device-fixed")
+    monkeypatch.setattr(flow, "get_sentinel_token", lambda _device_id: calls.append(("sentinel",)) or "sentinel")
+    monkeypatch.setattr(flow, "fetch_client_auth_session_dump", lambda _stage="": {})
+    monkeypatch.setattr(flow, "_reauthorize_for_session", lambda _auth_url: "")
+
+    def authorize_continue(**_kwargs):
+        calls.append(("authorize_continue",))
+        return {
+            "page": {
+                "type": "email_otp_verification",
+                "payload": {"email_verification_mode": "passwordless_login"},
+            },
+            "continue_url": "https://auth.openai.com/email-verification",
+        }
+
+    def kickoff(mode=""):
+        calls.append(("kickoff", mode))
+        if mode == "protocol_verify_retry":
+            raise AssertionError("wrong-code recovery must restart login state before requesting another OTP")
+        return True
+
+    def verify_otp(code):
+        calls.append(("verify", code))
+        if code == "111111":
+            raise RuntimeError('OTP 验证失败: 401 - {"code":"wrong_email_otp_code"}')
+        flow.result.refresh_token = "rt-after-restarted-login"
+        return {"continue_url": ""}
+
+    class Mail:
+        def wait_for_otp(self, email, timeout=0, issued_after=0, ignored_codes=None):
+            calls.append(("wait", email, tuple(sorted(ignored_codes or []))))
+            return "222222" if "111111" in (ignored_codes or set()) else "111111"
+
+    monkeypatch.setattr(flow, "authorize_continue", authorize_continue)
+    monkeypatch.setattr(flow, "kickoff_otp_delivery", kickoff)
+    monkeypatch.setattr(flow, "verify_otp", verify_otp)
+
+    result = flow.run_protocol_login(Mail(), "user@example.com", password="")
+
+    assert result.refresh_token == "rt-after-restarted-login"
+    assert calls.count(("authorize_continue",)) == 2
+    assert ("kickoff", "protocol_need_otp") in calls
+    assert ("kickoff", "protocol_verify_retry") not in calls
+    assert ("wait", "user@example.com", ("111111",)) in calls
 
 
 def test_codex_rt_exchange_handles_add_phone_before_authorize_retry(monkeypatch):
@@ -2485,6 +2677,65 @@ def test_refresh_only_protocol_login_skips_generic_exchange_after_codex_failure(
     assert calls == ["codex_rt_exchange"]
 
 
+def test_existing_protocol_login_uses_chatgpt_session_without_codex_rt(monkeypatch):
+    auth_flow = _load_auth_flow_module("auth_flow_existing_login_no_codex_rt_test")
+    flow = _make_flow(auth_flow)
+    callback_url = "https://chatgpt.com/api/auth/callback/openai?code=web-code&state=web-state"
+    consumed = {"callback": False}
+
+    monkeypatch.delenv("OAUTH_REFRESH_ONLY", raising=False)
+    monkeypatch.setenv("OAUTH_CODEX_RT_BEFORE_CALLBACK", "1")
+    monkeypatch.setenv("OAUTH_CODEX_RT_EXCHANGE", "1")
+    monkeypatch.setattr(flow, "check_proxy", lambda: True)
+    monkeypatch.setattr(flow, "get_csrf_token", lambda: "csrf")
+    monkeypatch.setattr(flow, "get_auth_url", lambda _csrf: "https://auth.openai.com/oauth/authorize")
+    monkeypatch.setattr(flow, "auth_oauth_init", lambda _auth_url: "device-fixed")
+    monkeypatch.setattr(flow, "get_sentinel_token", lambda _device_id: "sentinel")
+    monkeypatch.setattr(flow, "kickoff_otp_delivery", lambda _mode: True)
+    monkeypatch.setattr(flow, "fetch_client_auth_session_dump", lambda _stage="": {})
+    monkeypatch.setattr(flow, "oauth_codex_rt_exchange", lambda **_kwargs: pytest.fail("existing login must not force Codex RT"))
+    monkeypatch.setattr(flow, "oauth_token_exchange", lambda *_args, **_kwargs: pytest.fail("generic exchange stays opt-in"))
+
+    def authorize_continue(**_kwargs):
+        return {
+            "page": {
+                "type": "email_otp_verification",
+                "payload": {"email_verification_mode": "passwordless_login"},
+            },
+            "continue_url": "https://auth.openai.com/email-verification",
+        }
+
+    def verify_otp(_code):
+        return {"continue_url": "https://auth.openai.com/sign-in-with-chatgpt/codex/consent"}
+
+    def follow_redirect_chain(_url):
+        return callback_url, callback_url
+
+    def consume_callback(callback, final_url="", **_kwargs):
+        consumed["callback"] = callback == callback_url or final_url == callback_url
+        return consumed["callback"]
+
+    def get_auth_session():
+        if consumed["callback"]:
+            flow.result.session_token = "session-existing"
+            flow.result.access_token = "access-existing"
+        return flow.result.session_token, flow.result.access_token
+
+    monkeypatch.setattr(flow, "authorize_continue", authorize_continue)
+    monkeypatch.setattr(flow, "verify_otp", verify_otp)
+    monkeypatch.setattr(flow, "follow_redirect_chain", follow_redirect_chain)
+    monkeypatch.setattr(flow, "_consume_chatgpt_callback_for_session_if_needed", consume_callback)
+    monkeypatch.setattr(flow, "get_auth_session", get_auth_session)
+    mail = types.SimpleNamespace(wait_for_otp=lambda email, timeout=0, issued_after=0, **_kwargs: "123456")
+
+    result = flow.run_protocol_login(mail, "existing@example.com", password="")
+
+    assert result.session_token == "session-existing"
+    assert result.access_token == "access-existing"
+    assert result.refresh_token == ""
+    assert consumed["callback"] is True
+
+
 def test_generic_oauth_token_exchange_is_opt_in_for_normal_protocol(monkeypatch):
     auth_flow = _load_auth_flow_module("auth_flow_generic_exchange_opt_in_test")
     flow = _make_flow(auth_flow)
@@ -2854,6 +3105,23 @@ def test_register_new_account_about_you_rejection_is_fatal(monkeypatch):
 
     with pytest.raises(RuntimeError, match="about-you"):
         flow.run_register(mail)
+
+
+def test_about_you_failure_preserves_user_already_exists_reason(monkeypatch):
+    auth_flow = _load_auth_flow_module("auth_flow_about_you_preserves_already_exists_test")
+    flow = _make_flow(auth_flow)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        flow._raise_registration_about_you_failure(
+            RuntimeError(
+                '创建账户失败: 400 - {"error":{"message":"An account already exists '
+                'for this email address, please login instead.","code":"user_already_exists"}}'
+            ),
+            stage="注册 OTP 后",
+        )
+
+    assert "about-you" in str(exc_info.value)
+    assert "user_already_exists" in str(exc_info.value)
 
 
 def test_register_passwordless_signup_about_you_rejection_is_fatal(monkeypatch):

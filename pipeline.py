@@ -571,6 +571,16 @@ class FatalTaskStop(RuntimeError):
     pass
 
 
+def _is_account_unusable_error(error: str) -> bool:
+    """Detect OpenAI states where signup should pivot to existing-account login."""
+    text = str(error or "").lower()
+    return (
+        "user_already_exists" in text
+        or "account already exists for this email" in text
+        or "please login instead" in text
+    )
+
+
 def _is_usms8_prefix_exhausted_text(value: str) -> bool:
     """Detect fatal usms8 prefix exhaustion across child-process logs and exceptions."""
     text = str(value or "")
@@ -639,6 +649,145 @@ def _mark_outlook_registration_result(
         print(f"[register] Outlook 账号状态更新失败: {e}")
 
 
+def _existing_registered_identity(account_info: dict) -> dict:
+    """Return an existing DB row when the rejected target is already registered locally."""
+    if not isinstance(account_info, dict):
+        return {}
+    email = _norm_email(account_info.get("email") or account_info.get("bound_email") or "")
+    if email:
+        found = get_db().find_latest_registered_account_by_identifier(email, "email")
+        if found:
+            return found
+    identifier_type = str(account_info.get("account_identifier_type") or "").strip().lower()
+    phone_number = str(
+        account_info.get("phone_number")
+        or (account_info.get("account_identifier") if identifier_type == "phone" else "")
+        or ""
+    ).strip()
+    if phone_number:
+        return get_db().find_latest_registered_account_by_identifier(phone_number, "phone")
+    return {}
+
+
+def _recover_existing_outlook_account(
+    email: str,
+    *,
+    cardw_config_path: str,
+    python: str,
+    timeout: int,
+    keep_config_proxy: bool,
+) -> dict:
+    """Log into an OpenAI account that signup reported as already existing."""
+    target = _norm_email(email)
+    if not target:
+        return {}
+    if _existing_registered_identity({"email": target}):
+        print(f"[register] 本地库已存在账号 {target}，跳过恢复登录并换下一个")
+        return {}
+
+    script = r"""
+import json, logging, os, sys
+auth_bundle_dir = sys.argv[1]
+config_path = sys.argv[2]
+card_dir = sys.argv[3] if len(sys.argv) > 3 else ""
+login_email = sys.argv[4] if len(sys.argv) > 4 else ""
+sys.path.insert(0, auth_bundle_dir)
+if card_dir and card_dir not in sys.path:
+    sys.path.insert(0, card_dir)
+from config import Config
+from auth_flow import AuthFlow
+from mail_provider import MailProvider
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s", datefmt="%H:%M:%S")
+cfg = Config.from_file(config_path)
+keep_config_proxy = os.getenv("PAYMENTPAY_PROTOCOL_KEEP_CONFIG_PROXY", "0").strip().lower() in {"1", "true", "yes"}
+if not keep_config_proxy:
+    cfg.proxy = ""
+mail = MailProvider(cfg.mail.catch_all_domain, proxy=cfg.proxy if keep_config_proxy else "")
+flow = AuthFlow(cfg)
+try:
+    from card import _install_protocol_usms8_add_phone_handler
+    # Existing accounts may still hit add-phone before about-you; reuse the
+    # shared handler so recovery follows the same phone verification path.
+    _install_protocol_usms8_add_phone_handler(flow)
+except Exception as e:
+    logging.getLogger(__name__).warning("usms8 add-phone handler install failed: %s", e)
+result = flow.run_protocol_login(mail, email=login_email, password="")
+print("LOCALAUTH_RESULT_JSON=" + json.dumps(result.to_dict(), ensure_ascii=False), flush=True)
+"""
+    env = dict(os.environ)
+    env.pop("HTTP_PROXY", None)
+    env.pop("HTTPS_PROXY", None)
+    env.pop("http_proxy", None)
+    env.pop("https_proxy", None)
+    # Existing accounts that still need add-phone cannot complete the Codex
+    # refresh-token OAuth chain; recovery only needs ChatGPT session/access.
+    env["OAUTH_REFRESH_ONLY"] = "0"
+    env["OAUTH_CODEX_RT_BEFORE_CALLBACK"] = "0"
+    env["OAUTH_CODEX_RT_EXCHANGE"] = "0"
+    env["OAUTH_SECONDARY_AUTHORIZE_EXCHANGE"] = "0"
+    if keep_config_proxy:
+        env["PAYMENTPAY_PROTOCOL_KEEP_CONFIG_PROXY"] = "1"
+    cmd = [python, "-c", script, str(CARDW_DIR), str(cardw_config_path), str(CARD_DIR), target]
+    print(f"[register] 账号已存在，尝试直接登录并补全资料: {target}")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=env,
+        cwd=str(CARDW_DIR),
+    )
+    result_json = None
+    lines: list[str] = []
+    try:
+        deadline = time.time() + timeout
+        for line in proc.stdout:
+            line = line.rstrip("\n")
+            if line.startswith("LOCALAUTH_RESULT_JSON="):
+                # Recovery output contains live auth tokens; log only lengths.
+                result_json = json.loads(line.split("=", 1)[1])
+                lines.append("LOCALAUTH_RESULT_JSON=<redacted>")
+                print(
+                    "  [reg-login] LOCALAUTH_RESULT_JSON="
+                    f"email={result_json.get('email', '')} "
+                    f"session_token_len={len(str(result_json.get('session_token') or ''))} "
+                    f"access_token_len={len(str(result_json.get('access_token') or ''))}"
+                )
+            else:
+                lines.append(line)
+                print(f"  [reg-login] {line}")
+            if time.time() > deadline:
+                proc.kill()
+                raise RegistrationError("已有账号登录恢复超时")
+    finally:
+        proc.wait()
+
+    if proc.returncode != 0 or not isinstance(result_json, dict):
+        tail = "\n".join(lines[-5:])
+        raise RegistrationError(f"已有账号登录恢复失败 (exit={proc.returncode}): {tail}")
+    if not (str(result_json.get("session_token") or "").strip() or str(result_json.get("access_token") or "").strip()):
+        raise RegistrationError("已有账号登录恢复完成但未获取到凭证")
+
+    # The recovered OpenAI identity may include a phone primary identifier; if
+    # it is already in the local DB, keep the old row and burn this pool item.
+    if _existing_registered_identity(result_json):
+        identity = result_json.get("account_identifier") or result_json.get("phone_number") or result_json.get("email") or target
+        print(f"[register] 恢复结果已存在本地库: {identity}，跳过重复入库")
+        return {}
+    result_json.setdefault("email", target)
+    if not result_json.get("account_identifier_type"):
+        result_json["account_identifier_type"] = "email"
+    if not result_json.get("account_identifier"):
+        result_json["account_identifier"] = result_json.get("email") or target
+    if not result_json.get("signup_method"):
+        result_json["signup_method"] = "email"
+    result_json["ts"] = datetime.now(timezone.utc).isoformat()
+    get_db().add_registered_account(result_json)
+    _mark_outlook_registration_result(target, success=True)
+    print(f"[register] 已有账号登录恢复成功并入库: {target}")
+    return result_json
+
+
 def _mark_icloud_registration_result(email: str, *, success: bool, error: str = "") -> None:
     """Best-effort parent-side X7 iCloud alias cleanup if the child is killed."""
     target = (email or "").strip()
@@ -665,7 +814,9 @@ def _mark_icloud_registration_result(email: str, *, success: bool, error: str = 
 def register(cardw_config_path, proxy=None, python=None, timeout=600,
              browser: bool | None = None,
              signup_method: str = "",
-             skip_add_phone: bool = False):
+             skip_add_phone: bool = False,
+             keep_config_proxy: bool = False,
+             _unusable_retry_count: int = 0):
     """注册一个新 ChatGPT 账号。
 
     `browser` 优先级：显式参数 > `WEBUI_REG_MODE` 环境变量 > 默认 True。
@@ -699,12 +850,24 @@ from browser_register import browser_register
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s", datefmt="%H:%M:%S")
 cfg = Config.from_file(config_path)
 mail = MailProvider(cfg.mail.catch_all_domain, proxy=cfg.proxy)
+def _is_account_unusable_error(error):
+    text = str(error or "").lower()
+    return (
+        "user_already_exists" in text
+        or "account already exists for this email" in text
+        or "please login instead" in text
+    )
 try:
     result = browser_register(cfg, mail)
     mail.mark_registration_result(result.get("email", ""), success=True)
     print("LOCALAUTH_RESULT_JSON=" + json.dumps(result, ensure_ascii=False), flush=True)
 except Exception as e:
-    mail.mark_registration_result(getattr(mail, "current_email", ""), success=False, error=str(e))
+    err = str(e)
+    email = getattr(mail, "current_email", "")
+    mail.mark_registration_result(email, success=False, error=err)
+    if _is_account_unusable_error(err):
+        print("LOCALAUTH_ACCOUNT_UNUSABLE_JSON=" + json.dumps({"email": email, "error": err}, ensure_ascii=False), flush=True)
+        sys.exit(0)
     raise
 """
     else:
@@ -721,10 +884,20 @@ from auth_flow import AuthFlow
 from mail_provider import MailProvider
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s", datefmt="%H:%M:%S")
 cfg = Config.from_file(config_path)
-cfg.proxy = ""
-# Protocol registration should use the operator's system network/VPN, not the payment proxy.
-mail = MailProvider(cfg.mail.catch_all_domain, proxy="")
+keep_config_proxy = os.getenv("PAYMENTPAY_PROTOCOL_KEEP_CONFIG_PROXY", "0").strip().lower() in {"1", "true", "yes"}
+# Normal protocol registration stays direct; dual-backup phase one sets the
+# explicit keep flag so auth and checkout-link generation share the JP exit IP.
+if not keep_config_proxy:
+    cfg.proxy = ""
+mail = MailProvider(cfg.mail.catch_all_domain, proxy=cfg.proxy if keep_config_proxy else "")
 flow = AuthFlow(cfg)
+def _is_account_unusable_error(error):
+    text = str(error or "").lower()
+    return (
+        "user_already_exists" in text
+        or "account already exists for this email" in text
+        or "please login instead" in text
+    )
 try:
     from card import _install_protocol_usms8_add_phone_handler
     # Protocol registration can hit Codex add-phone before card.py owns the flow.
@@ -737,7 +910,20 @@ try:
     mail.mark_registration_result(result.email, success=True)
     print("LOCALAUTH_RESULT_JSON=" + json.dumps(result.to_dict(), ensure_ascii=False), flush=True)
 except Exception as e:
-    mail.mark_registration_result(getattr(mail, "current_email", ""), success=False, error=str(e))
+    err = str(e)
+    email = getattr(mail, "current_email", "")
+    mail.mark_registration_result(email, success=False, error=err)
+    if _is_account_unusable_error(err):
+        identity = {
+            "email": getattr(flow.result, "email", "") or email,
+            "bound_email": getattr(flow.result, "bound_email", ""),
+            "account_identifier_type": getattr(flow.result, "account_identifier_type", ""),
+            "account_identifier": getattr(flow.result, "account_identifier", ""),
+            "phone_number": getattr(flow.result, "phone_number", ""),
+            "error": err,
+        }
+        print("LOCALAUTH_ACCOUNT_UNUSABLE_JSON=" + json.dumps(identity, ensure_ascii=False), flush=True)
+        sys.exit(0)
     raise
 """
 
@@ -756,6 +942,10 @@ except Exception as e:
     if skip_add_phone:
         env["USMS8_RT_ADD_PHONE_ENABLED"] = "0"
         env["WEBUI_EXTERNAL_RT_SKIP_ADD_PHONE"] = "1"
+    if keep_config_proxy:
+        # Dual-backup phase one writes a deliberate Webshare relay into the
+        # CTF-reg config; this flag tells the protocol child not to clear it.
+        env["PAYMENTPAY_PROTOCOL_KEEP_CONFIG_PROXY"] = "1"
     if proxy:
         # 代理通过配置文件传递，不通过环境变量
 
@@ -771,6 +961,7 @@ except Exception as e:
     )
 
     result_json = None
+    account_unusable_json = None
     outlook_email = ""
     icloud_email = ""
     lines = []
@@ -787,6 +978,9 @@ except Exception as e:
             if line.startswith("LOCALAUTH_RESULT_JSON="):
                 payload = line.split("=", 1)[1]
                 result_json = json.loads(payload)
+            if line.startswith("LOCALAUTH_ACCOUNT_UNUSABLE_JSON="):
+                payload = line.split("=", 1)[1]
+                account_unusable_json = json.loads(payload)
             if time.time() > deadline:
                 proc.kill()
                 _mark_outlook_registration_result(
@@ -799,6 +993,51 @@ except Exception as e:
                 raise RegistrationError("注册超时")
     finally:
         proc.wait()
+
+    if account_unusable_json and result_json is None:
+        error = str(account_unusable_json.get("error") or "账号已存在/不可用，跳过")
+        unusable_email = str(account_unusable_json.get("email") or outlook_email or icloud_email or "").strip()
+        if _is_account_unusable_error(error) and unusable_email:
+            try:
+                if _existing_registered_identity(account_unusable_json):
+                    print(f"[register] 本地库已存在 {unusable_email}，按重复账号处理并换下一个")
+                else:
+                    recovered = _recover_existing_outlook_account(
+                        unusable_email,
+                        cardw_config_path=cardw_config_path,
+                        python=python,
+                        timeout=timeout,
+                        keep_config_proxy=keep_config_proxy,
+                    )
+                    if recovered:
+                        return recovered
+            except Exception as e:
+                print(f"[register] 已有账号登录恢复失败，继续按不可用账号处理: {type(e).__name__}: {str(e)[:200]}")
+        _mark_outlook_registration_result(
+            unusable_email,
+            success=False,
+            error=error,
+            checked_out_after=register_started_at,
+        )
+        _mark_icloud_registration_result(unusable_email or icloud_email, success=False, error=error)
+        try:
+            max_retries = max(0, int(os.environ.get("REGISTER_ACCOUNT_UNUSABLE_MAX_RETRIES", "20") or 20))
+        except Exception:
+            max_retries = 20
+        print(f"[register] 账号已存在/不可用，已移出可用池并继续下一个: {unusable_email or '?'}")
+        if _unusable_retry_count >= max_retries:
+            raise RegistrationError(f"连续跳过不可用账号已达到上限 {max_retries}: {error}")
+        return register(
+            cardw_config_path,
+            proxy=proxy,
+            python=python,
+            timeout=timeout,
+            browser=browser,
+            signup_method=signup_method,
+            skip_add_phone=skip_add_phone,
+            keep_config_proxy=keep_config_proxy,
+            _unusable_retry_count=_unusable_retry_count + 1,
+        )
 
     if proc.returncode != 0 and result_json is None:
         last_lines = "\n".join(lines[-5:])
@@ -843,6 +1082,9 @@ class PaymentError(RuntimeError):
     pass
 
 
+PAY_BROWSER_TIMEOUT_STATUS = "超时pay失败,请重试"
+
+
 class DatadomeSliderError(PaymentError):
     """PayPal 页面被 DataDome 可见滑块拦截，需要换 IP 重试。"""
     pass
@@ -874,6 +1116,22 @@ def _codex_oauth_client_id_from_card_cfg(cfg: dict) -> str:
             continue
         return client_id
     return ""
+
+
+def _codex_oauth_client_id_for_refresh_exchange(cfg: dict) -> str:
+    """Resolve a usable Codex client_id for parent refresh_token grant calls."""
+    for value in (
+        _codex_oauth_client_id_from_card_cfg(cfg),
+        os.environ.get("OAUTH_CODEX_CLIENT_ID", ""),
+        "app_EMoamEEZ73f0CkXaXp7hrann",
+    ):
+        client_id = str(value or "").strip()
+        if not client_id:
+            continue
+        if client_id.startswith("YOUR_") or client_id.endswith("_CLIENT_ID"):
+            continue
+        return client_id
+    return "app_EMoamEEZ73f0CkXaXp7hrann"
 
 
 def _cpa_cfg_for_card_payment(card_cfg: dict) -> dict:
@@ -1136,8 +1394,28 @@ def _proxy_latency_ms(proxy_info: dict) -> float | None:
     return None
 
 
+def _webshare_phase_country(ws_cfg: dict, phase: str, fallback: str = "") -> str:
+    """Read a phase-specific Webshare country while keeping old configs compatible."""
+    if not isinstance(ws_cfg, dict):
+        return fallback
+    aliases = {
+        "phase1": ("phase1_country", "first_phase_country", "link_only_country"),
+        "phase2": ("phase2_country", "second_phase_country", "browser_country"),
+    }
+    for key in aliases.get(phase, ()):
+        country = str(ws_cfg.get(key) or "").strip().upper()
+        if country:
+            return country
+    return str(fallback or "").strip().upper()
+
+
+def _phase_webshare_local_proxy_url(card_cfg: dict | None) -> str:
+    """Return the local Webshare relay URL used by phase-specific temp configs."""
+    return _webshare_local_proxy_url(card_cfg or {})
+
+
 def _prepare_paypal_link_only_proxy(card_cfg: dict, team_client=None) -> dict:
-    """Keep PayPal phase-one link generation on the system network/VPN."""
+    """Ensure PayPal phase one uses an existing JP Webshare relay when possible."""
     ws_cfg = (card_cfg or {}).get("webshare") if isinstance(card_cfg, dict) else {}
     if not isinstance(ws_cfg, dict) or not ws_cfg.get("enabled"):
         print("[Webshare] 双备份第一阶段未启用 webshare，走系统网络")
@@ -1146,8 +1424,79 @@ def _prepare_paypal_link_only_proxy(card_cfg: dict, team_client=None) -> dict:
         print("[Webshare] 双备份第一阶段缺少 webshare.api_key，走系统网络")
         return {}
 
-    print("[Webshare] 双备份第一阶段默认不使用 Webshare，走系统网络/VPN")
-    return {}
+    country = _webshare_phase_country(ws_cfg, "phase1", "JP")
+    ws_cfg["lock_country"] = country
+    ws_cfg["gost_upstream_scheme"] = str(ws_cfg.get("gost_upstream_scheme") or "socks5h")
+    client = WebshareClient(str(ws_cfg.get("api_key") or ""))
+    listen_port = int(ws_cfg.get("gost_listen_port", 18898))
+    probe_timeout = _gost_probe_timeout_s(ws_cfg)
+    print(f"[Webshare] 双备份第一阶段扫描池内 {country} 节点并启用本地 gost 中继")
+
+    current_proxy = {}
+    try:
+        current_proxy = client.get_current_proxy()
+    except Exception as e:
+        print(f"[Webshare] 双备份第一阶段查询当前代理失败，将扫描池内 {country}: {e}")
+    current_country = str(current_proxy.get("country_code") or current_proxy.get("country") or "").strip().upper()
+    if current_proxy.get("valid") and current_country == country:
+        if _ensure_gost_alive(card_cfg, team_client=team_client, current_proxy=current_proxy):
+            print(f"[Webshare] 双备份第一阶段当前代理已是 {country}，gost 中继已可用")
+            return current_proxy
+        print(f"[Webshare] 双备份第一阶段当前 {country} 代理的 gost 中继不可用，将扫描池内 {country} 代理")
+
+    matched_count = 0
+    relay_failures: list[str] = []
+    scan_error = ""
+    try:
+        page_size = int(ws_cfg.get("scan_page_size", 100) or 100)
+        max_pages = int(ws_cfg.get("scan_max_pages", 10) or 10)
+        for candidate in client.iter_proxies(page_size=page_size, max_pages=max_pages):
+            candidate_country = str(candidate.get("country_code") or candidate.get("country") or "").strip().upper()
+            if not candidate.get("valid") or candidate_country != country:
+                continue
+            matched_count += 1
+            candidate_addr = f"{candidate.get('proxy_address')}:{candidate.get('port')}"
+            print(f"[Webshare] 双备份第一阶段复用池内 {country} 代理: {candidate_addr}")
+            try:
+                relay_ready = _restart_gost_from_webshare_proxy(
+                    candidate,
+                    card_cfg,
+                    listen_port,
+                    probe_timeout,
+                    team_client=team_client,
+                    label=f"池内 {country} Webshare 代理",
+                )
+            except Exception as e:
+                # One bad relay/probe must not stop the whole pool scan; keep
+                # trying later JP nodes and preserve the real failure for logs.
+                relay_failures.append(f"{candidate_addr}: {e}")
+                print(f"[Webshare] 双备份第一阶段 {candidate_addr} gost 中继异常，继续扫描: {e}")
+                continue
+            if relay_ready:
+                return candidate
+            relay_failures.append(f"{candidate_addr}: gost 中继/探活失败")
+            print(f"[Webshare] 双备份第一阶段 {candidate_addr} gost 中继/探活失败，继续扫描")
+    except Exception as e:
+        scan_error = str(e)
+        print(f"[Webshare] 双备份第一阶段扫描池内 {country} 代理中断: {e}")
+
+    if ws_cfg.get("phase1_refresh_if_missing", False):
+        print(f"[Webshare] 池内无可用 {country} 代理，按配置 refresh 切换目标节点")
+        proxy_info = _rotate_webshare_ip(card_cfg, team_client=team_client, force=True, start_gost=True)
+        country_returned = str(proxy_info.get("country_code") or proxy_info.get("country") or "").strip().upper()
+        if country_returned and country_returned != country:
+            raise RuntimeError(f"PayPal 第一阶段需要 {country} 节点，当前 Webshare 返回 {country_returned or 'unknown'}")
+        return proxy_info
+
+    if matched_count:
+        detail = relay_failures[-1] if relay_failures else "未知 gost 中继失败"
+        raise RuntimeError(
+            f"PayPal 第一阶段找到 {matched_count} 个池内 {country} 节点，但 gost 中继/探活全部失败；"
+            f"最后失败: {detail}"
+        )
+    if scan_error:
+        raise RuntimeError(f"PayPal 第一阶段扫描 Webshare 代理池失败，无法确认 {country} 节点: {scan_error}")
+    raise RuntimeError(f"PayPal 第一阶段需要池内已有 {country} 节点，但 Webshare 代理池没有找到该国家节点")
 
 
 def _write_temp_json_config(data: dict, prefix: str) -> str:
@@ -1171,8 +1520,8 @@ def _resolve_relative_config_path(path: str, base_config_path: str = "") -> str:
     return str((base / p).resolve())
 
 
-def _first_phase_register_config(cardw_config_path: str) -> str:
-    """Create a no-proxy registration config so phase one follows the system VPN."""
+def _first_phase_register_config(cardw_config_path: str, card_cfg: dict | None = None) -> str:
+    """Create a registration config that follows the phase-one Webshare relay."""
     resolved = _resolve_relative_config_path(cardw_config_path)
     if not resolved or not os.path.exists(resolved):
         return cardw_config_path
@@ -1183,10 +1532,16 @@ def _first_phase_register_config(cardw_config_path: str) -> str:
         return cardw_config_path
     if not isinstance(data, dict):
         return cardw_config_path
-    if data.get("proxy", "") == "":
+    proxy_url = _phase_webshare_local_proxy_url(card_cfg)
+    if not proxy_url:
+        if data.get("proxy", "") == "":
+            return resolved
+        data["proxy"] = ""
+        return _write_temp_json_config(data, "paymentpay-reg-noproxy-")
+    if data.get("proxy", "") == proxy_url:
         return resolved
-    data["proxy"] = ""
-    return _write_temp_json_config(data, "paymentpay-reg-noproxy-")
+    data["proxy"] = proxy_url
+    return _write_temp_json_config(data, "paymentpay-reg-phase1proxy-")
 
 
 def _first_phase_checkout_config(
@@ -1194,7 +1549,7 @@ def _first_phase_checkout_config(
     card_cfg: dict | None = None,
     cardw_config_path: str = "",
 ) -> str:
-    """Create a no-proxy payment config for generating the hosted checkout link."""
+    """Create a payment config for generating the hosted link on phase-one proxy."""
     try:
         data = json.loads(json.dumps(card_cfg if isinstance(card_cfg, dict) else _read_card_cfg(card_config_path)))
     except Exception:
@@ -1202,24 +1557,31 @@ def _first_phase_checkout_config(
     if not isinstance(data, dict):
         return card_config_path
 
-    data["proxy"] = ""
+    proxy_url = _phase_webshare_local_proxy_url(data)
+    data["proxy"] = proxy_url
     fresh = data.setdefault("fresh_checkout", {})
     if isinstance(fresh, dict):
-        # Explicit direct proxy override makes card.py ignore the Webshare/gost top-level proxy
-        # while still allowing the user's system VPN/TUN route to carry traffic.
-        fresh["proxy"] = ""
+        # card.py's auto-register bridge reads fresh_checkout.proxy before it
+        # writes the CTF-reg temp config, so keep phase-one auth and link
+        # generation on the same Webshare exit IP.
+        fresh["proxy"] = proxy_url
         auth = fresh.setdefault("auth", {})
         if isinstance(auth, dict):
             auto = auth.setdefault("auto_register", {})
             if isinstance(auto, dict):
+                auto["use_ctf_proxy"] = bool(proxy_url)
+                auto_env = auto.setdefault("env", {})
+                if isinstance(auto_env, dict) and proxy_url:
+                    auto_env["PAYMENTPAY_PROTOCOL_KEEP_CONFIG_PROXY"] = "1"
                 reg_path = cardw_config_path or auto.get("config_path") or ""
                 if reg_path:
-                    no_proxy_reg = _first_phase_register_config(
-                        _resolve_relative_config_path(reg_path, card_config_path)
+                    phase_reg = _first_phase_register_config(
+                        _resolve_relative_config_path(reg_path, card_config_path),
+                        data,
                     )
-                    if no_proxy_reg:
-                        auto["config_path"] = no_proxy_reg
-    return _write_temp_json_config(data, "paymentpay-pay-noproxy-")
+                    if phase_reg:
+                        auto["config_path"] = phase_reg
+    return _write_temp_json_config(data, "paymentpay-pay-phase1proxy-")
 
 
 def _webshare_local_proxy_url(card_cfg: dict) -> str:
@@ -1347,6 +1709,7 @@ def _checkout_browser_open_config(
     card_config_path: str,
     card_cfg: dict | None = None,
     proxy_info: dict | None = None,
+    firefox_restart_returns_to_parent: bool = False,
 ) -> str:
     """Create a browser-open config that points the visible browser at the local gost relay."""
     try:
@@ -1355,11 +1718,17 @@ def _checkout_browser_open_config(
         return card_config_path
     if not isinstance(data, dict):
         return card_config_path
+    if firefox_restart_returns_to_parent:
+        browser_cfg = data.get("paypal_browser")
+        if not isinstance(browser_cfg, dict):
+            browser_cfg = {}
+            data["paypal_browser"] = browser_cfg
+        browser_cfg["firefox_restart_returns_to_parent"] = True
     proxy_url = _webshare_local_proxy_url(data) or _webshare_direct_proxy_url(proxy_info or {}, data)
     if not proxy_url:
         # Even without a proxy_url override, still try to wire DataDome runtime
         # (user may have configured captcha.datadome.proxy directly).
-        if (((data.get("captcha") or {}).get("datadome") or {}).get("enabled")):
+        if firefox_restart_returns_to_parent or (((data.get("captcha") or {}).get("datadome") or {}).get("enabled")):
             _inject_datadome_resolved_proxy(data, proxy_info)
             return _write_temp_json_config(data, "paymentpay-open-usproxy-")
         return card_config_path
@@ -1368,8 +1737,13 @@ def _checkout_browser_open_config(
     return _write_temp_json_config(data, "paymentpay-open-usproxy-")
 
 
-def _prepare_paypal_browser_open_proxy(card_cfg: dict, team_client=None) -> dict:
-    """Ensure Webshare is on a US proxy before opening the PayPal checkout link."""
+def _prepare_paypal_browser_open_proxy(
+    card_cfg: dict,
+    team_client=None,
+    force_refresh: bool = False,
+    exclude_proxies: list[dict] | None = None,
+) -> dict:
+    """Ensure Webshare is on the phase-two proxy before opening PayPal."""
     ws_cfg = (card_cfg or {}).get("webshare") if isinstance(card_cfg, dict) else {}
     if not isinstance(ws_cfg, dict) or not ws_cfg.get("enabled"):
         print("[Webshare] PayPal 第二阶段未启用 webshare，沿用当前代理配置")
@@ -1378,62 +1752,206 @@ def _prepare_paypal_browser_open_proxy(card_cfg: dict, team_client=None) -> dict
         print("[Webshare] PayPal 第二阶段缺少 webshare.api_key，沿用当前代理配置")
         return {}
 
-    ws_cfg["lock_country"] = "US"
+    phase_country = _webshare_phase_country(ws_cfg, "phase2", "US")
+    ws_cfg["lock_country"] = phase_country
     ws_cfg["gost_upstream_scheme"] = str(ws_cfg.get("gost_upstream_scheme") or "socks5h")
-    client = WebshareClient(str(ws_cfg.get("api_key") or ""))
     listen_port = int(ws_cfg.get("gost_listen_port", 18898))
     probe_timeout = _gost_probe_timeout_s(ws_cfg)
+    client = WebshareClient(str(ws_cfg.get("api_key") or ""))
+
+    def proxy_key(proxy: dict) -> tuple[str, str]:
+        return (
+            str((proxy or {}).get("proxy_address") or (proxy or {}).get("host") or "").strip(),
+            str((proxy or {}).get("port") or "").strip(),
+        )
+
     current_proxy = {}
     try:
         current_proxy = client.get_current_proxy()
     except Exception as e:
-        print(f"[Webshare] PayPal 第二阶段查询当前代理失败，将尝试切换 US: {e}")
+        print(f"[Webshare] PayPal 第二阶段查询当前代理失败，将尝试切换 {phase_country}: {e}")
     current_country = str(current_proxy.get("country_code") or current_proxy.get("country") or "").strip().upper()
-    if current_proxy.get("valid") and current_country == "US":
+    current_key = proxy_key(current_proxy)
+    excluded_keys = {
+        key for key in (proxy_key(proxy) for proxy in (exclude_proxies or []))
+        if key[0] or key[1]
+    }
+    if force_refresh:
+        # Historical name kept for callers; retry switches within the existing
+        # Webshare pool and must not consume replacement quota.
+        print(f"[Webshare] PayPal 第二阶段错误重试，从现有代理池切换 {phase_country} 节点（不刷新额度）")
+        proxy_info = {}
+    elif current_proxy.get("valid") and current_country == phase_country:
         if _ensure_gost_alive(card_cfg, team_client=team_client, current_proxy=current_proxy):
-            print("[Webshare] PayPal 第二阶段当前代理已是 US，gost 中继已可用，直接用于浏览器")
+            print(f"[Webshare] PayPal 第二阶段当前代理已是 {phase_country}，gost 中继已可用，直接用于浏览器")
             proxy_info = current_proxy
         else:
-            print("[Webshare] PayPal 第二阶段当前 US 代理的 gost 中继不可用，将扫描池内 US 代理")
+            print(f"[Webshare] PayPal 第二阶段当前 {phase_country} 代理的 gost 中继不可用，将扫描池内 {phase_country} 代理")
             proxy_info = {}
     else:
-        print("[Webshare] PayPal 第二阶段先扫描池内美国节点")
+        print(f"[Webshare] PayPal 第二阶段先扫描池内 {phase_country} 节点")
         proxy_info = {}
 
     if not proxy_info:
+        matched_count = 0
+        relay_failures: list[str] = []
         try:
             page_size = int(ws_cfg.get("scan_page_size", 100) or 100)
             max_pages = int(ws_cfg.get("scan_max_pages", 10) or 10)
             for candidate in client.iter_proxies(page_size=page_size, max_pages=max_pages):
                 candidate_country = str(candidate.get("country_code") or candidate.get("country") or "").strip().upper()
-                if not candidate.get("valid") or candidate_country != "US":
+                if not candidate.get("valid") or candidate_country != phase_country:
                     continue
-                print(f"[Webshare] 复用池内 US 代理: {candidate.get('proxy_address')}:{candidate.get('port')}")
-                if _restart_gost_from_webshare_proxy(
-                    candidate,
-                    card_cfg,
-                    listen_port,
-                    probe_timeout,
-                    team_client=team_client,
-                    label="池内 US Webshare 代理",
-                ):
+                candidate_key = proxy_key(candidate)
+                if force_refresh and current_key and candidate_key == current_key:
+                    print(f"[Webshare] 跳过当前 {phase_country} 代理，继续寻找可切换节点: {candidate.get('proxy_address')}:{candidate.get('port')}")
+                    continue
+                if force_refresh and candidate_key in excluded_keys:
+                    # The browser may have used a pool proxy that Webshare no
+                    # longer reports as "current"; retry must still avoid it.
+                    print(f"[Webshare] 跳过上一轮已用 {phase_country} 代理，继续寻找可切换节点: {candidate.get('proxy_address')}:{candidate.get('port')}")
+                    continue
+                matched_count += 1
+                candidate_addr = f"{candidate.get('proxy_address')}:{candidate.get('port')}"
+                print(f"[Webshare] 复用池内 {phase_country} 代理: {candidate_addr}")
+                try:
+                    relay_ready = _restart_gost_from_webshare_proxy(
+                        candidate,
+                        card_cfg,
+                        listen_port,
+                        probe_timeout,
+                        team_client=team_client,
+                        label=f"池内 {phase_country} Webshare 代理",
+                    )
+                except Exception as e:
+                    # Keep scanning later country-matched nodes before falling
+                    # back to refresh, so one bad proxy does not waste quota.
+                    relay_failures.append(f"{candidate_addr}: {e}")
+                    print(f"[Webshare] {candidate_addr} gost 中继异常，继续扫描: {e}")
+                    continue
+                if relay_ready:
                     proxy_info = candidate
                     break
+                relay_failures.append(f"{candidate_addr}: gost 中继/探活失败")
+                print(f"[Webshare] {candidate_addr} gost 中继/探活失败，继续扫描")
         except Exception as e:
-            print(f"[Webshare] 扫描池内 US 代理失败，将尝试 refresh: {e}")
+            if force_refresh:
+                raise RuntimeError(f"PayPal 第二阶段扫描池内 {phase_country} 代理失败，无法切换节点: {e}") from e
+            print(f"[Webshare] 扫描池内 {phase_country} 代理失败，将尝试 refresh: {e}")
+        if not proxy_info and matched_count:
+            detail = relay_failures[-1] if relay_failures else "未知 gost 中继失败"
+            if force_refresh:
+                raise RuntimeError(
+                    f"PayPal 第二阶段找到 {matched_count} 个可切换的池内 {phase_country} 节点，"
+                    f"但 gost 中继/探活全部失败；最后失败: {detail}"
+                )
+            print(
+                f"[Webshare] 找到 {matched_count} 个池内 {phase_country} 节点，"
+                f"但 gost 中继/探活全部失败，将尝试 refresh；最后失败: {detail}"
+            )
 
     if not proxy_info:
-        print("[Webshare] 池内无可用 US 代理，尝试 refresh 切换美国节点")
+        if force_refresh:
+            raise RuntimeError(f"PayPal 第二阶段错误重试需要池内已有可切换的 {phase_country} 节点，但没有找到")
+        print(f"[Webshare] 池内无可用 {phase_country} 代理，尝试 refresh 切换目标节点")
         proxy_info = _rotate_webshare_ip(card_cfg, team_client=team_client, force=True, start_gost=True)
     country = str(proxy_info.get("country_code") or proxy_info.get("country") or "").strip().upper()
-    if country and country != "US":
-        raise RuntimeError(f"PayPal 第二阶段需要美国节点，当前 Webshare 返回 {country or 'unknown'}")
+    if country and country != phase_country:
+        raise RuntimeError(f"PayPal 第二阶段需要 {phase_country} 节点，当前 Webshare 返回 {country or 'unknown'}")
     if not _ensure_gost_alive(card_cfg, team_client=team_client, current_proxy=proxy_info):
         raise RuntimeError("PayPal 第二阶段 gost 本地中继不可用，无法打开浏览器")
     latency_ms = _proxy_latency_ms(proxy_info)
     if latency_ms is not None:
-        print(f"[Webshare] 美国节点延迟 {latency_ms:.0f}ms")
+        print(f"[Webshare] {phase_country} 节点延迟 {latency_ms:.0f}ms")
     return proxy_info
+
+
+def _paypal_checkout_browser_restart_attempts_from_cfg(card_cfg: dict | None) -> int:
+    """Read the checkout-stage browser relaunch limit from the payment config."""
+    browser_cfg = (card_cfg or {}).get("paypal_browser") if isinstance(card_cfg, dict) else {}
+    if not isinstance(browser_cfg, dict):
+        browser_cfg = {}
+    try:
+        value = int(browser_cfg.get(
+            "paypal_checkout_browser_restart_attempts",
+            browser_cfg.get("firefox_paypal_generic_error_restart_attempts", 2),
+        ))
+    except Exception:
+        value = 2
+    return max(0, min(value, 5))
+
+
+def _payment_status_from_checkout_browser_status(open_status: str) -> str:
+    """Translate browser-only terminal states into account-facing payment statuses."""
+    if open_status == "checkout_opened":
+        return "fresh_checkout_opened"
+    if open_status == "checkout_completed":
+        return "succeeded"
+    if open_status == "checkout_browser_timeout":
+        return PAY_BROWSER_TIMEOUT_STATUS
+    return open_status
+
+
+def _open_paypal_checkout_browser_with_us_retry(
+    card_config_path: str,
+    open_card_cfg: dict,
+    webshare_card_cfg: dict,
+    checkout_url: str,
+    *,
+    timeout: int,
+    team_client=None,
+    temp_paths: list[str] | None = None,
+) -> dict:
+    """Open Firefox checkout, switching to another existing US node when PayPal asks for restart."""
+    restart_limit = _paypal_checkout_browser_restart_attempts_from_cfg(open_card_cfg)
+    restart_count = 0
+    used_browser_proxies: list[dict] = []
+    while True:
+        if restart_count:
+            print(
+                "[Browser] Firefox PayPal 错误页后关闭浏览器，"
+                f"切换 US 节点并重试 ({restart_count}/{restart_limit})"
+            )
+            browser_proxy_info = _prepare_paypal_browser_open_proxy(
+                webshare_card_cfg,
+                team_client=team_client,
+                force_refresh=True,
+                exclude_proxies=used_browser_proxies,
+            )
+        else:
+            browser_proxy_info = _prepare_paypal_browser_open_proxy(
+                webshare_card_cfg,
+                team_client=team_client,
+            )
+        if isinstance(browser_proxy_info, dict) and browser_proxy_info:
+            # Keep every actual browser-stage upstream out of later retries for
+            # this checkout URL, even if Webshare's "current" pointer differs.
+            used_browser_proxies.append(dict(browser_proxy_info))
+        open_card_config = _checkout_browser_open_config(
+            card_config_path,
+            open_card_cfg,
+            proxy_info=browser_proxy_info,
+            firefox_restart_returns_to_parent=True,
+        )
+        if temp_paths is not None and open_card_config != card_config_path:
+            temp_paths.append(open_card_config)
+
+        open_result = open_paypal_checkout_browser(
+            open_card_config,
+            checkout_url,
+            timeout=timeout,
+        )
+        open_status = open_result.get("status", "unknown")
+        if open_status != "checkout_restart_requested":
+            if restart_count:
+                open_result["restart_count"] = restart_count
+            return open_result
+
+        raw = open_result.get("raw") if isinstance(open_result.get("raw"), dict) else {}
+        reason = str(raw.get("reason") or "checkout_restart_requested")
+        if restart_count >= restart_limit:
+            raise PaymentError(f"PayPal checkout 错误页反复出现，已达到 Firefox 重开上限 {restart_limit}: {reason}")
+        restart_count += 1
 
 
 # ──────────────────────────────────────────────
@@ -1485,7 +2003,7 @@ def pipeline(card_config_path, cardw_config_path=None, use_paypal=False,
             pool.mark_used(picked_domain)
             print(f"[DomainPool] 本次使用域: {picked_domain}")
     if fresh_only:
-        first_phase_cardw = _first_phase_register_config(effective_cardw)
+        first_phase_cardw = _first_phase_register_config(effective_cardw, card_cfg)
         if first_phase_cardw != effective_cardw:
             temp_first_phase_cardw = first_phase_cardw
             effective_cardw = first_phase_cardw
@@ -1493,7 +2011,7 @@ def pipeline(card_config_path, cardw_config_path=None, use_paypal=False,
     # CTF-pay 也覆盖 proxy（支付流程走同一代理）
     temp_card = None
     temp_first_phase_card = None
-    temp_open_phase_card = None
+    temp_open_phase_cards: list[str] = []
     effective_card = card_config_path
     if picked_proxy:
         temp_card = _rewrite_card_with_proxy(card_config_path, picked_proxy)
@@ -1515,6 +2033,7 @@ def pipeline(card_config_path, cardw_config_path=None, use_paypal=False,
                 browser=False if fresh_only else None,
                 signup_method="email" if fresh_only else "",
                 skip_add_phone=fresh_only,
+                keep_config_proxy=bool(fresh_only and _phase_webshare_local_proxy_url(card_cfg)),
             )
             reg_identity = _account_identity(reg, fallback_email=reg.get("email", ""))
             record["registration"] = {
@@ -1571,27 +2090,18 @@ def pipeline(card_config_path, cardw_config_path=None, use_paypal=False,
                 checkout_url = str(raw_result.get("url") or "").strip()
                 if not checkout_url:
                     raise PaymentError("fresh checkout 未返回可打开的长链接")
-                browser_proxy_info = _prepare_paypal_browser_open_proxy(card_cfg, team_client=team_client)
-                open_card_config = _checkout_browser_open_config(
+                open_result = _open_paypal_checkout_browser_with_us_retry(
                     effective_card,
                     _read_card_cfg(effective_card),
-                    proxy_info=browser_proxy_info,
-                )
-                if open_card_config != effective_card:
-                    temp_open_phase_card = open_card_config
-                open_result = open_paypal_checkout_browser(
-                    open_card_config,
+                    card_cfg,
                     checkout_url,
+                    team_client=team_client,
                     timeout=timeout_pay,
+                    temp_paths=temp_open_phase_cards,
                 )
                 open_status = open_result.get("status", "unknown")
                 record["payment"]["checkout_browser_status"] = open_status
-                if open_status == "checkout_opened":
-                    record["payment"]["status"] = "fresh_checkout_opened"
-                elif open_status == "checkout_completed":
-                    record["payment"]["status"] = "succeeded"
-                else:
-                    record["payment"]["status"] = open_status
+                record["payment"]["status"] = _payment_status_from_checkout_browser_status(open_status)
                 open_raw = open_result.get("raw") if isinstance(open_result.get("raw"), dict) else {}
                 if open_raw.get("url"):
                     record["payment"]["opened_url"] = open_raw.get("url")
@@ -1645,9 +2155,10 @@ def pipeline(card_config_path, cardw_config_path=None, use_paypal=False,
         if temp_first_phase_card and os.path.exists(temp_first_phase_card):
             try: os.unlink(temp_first_phase_card)
             except Exception: pass
-        if temp_open_phase_card and os.path.exists(temp_open_phase_card):
-            try: os.unlink(temp_open_phase_card)
-            except Exception: pass
+        for temp_open_phase_card in temp_open_phase_cards:
+            if temp_open_phase_card and os.path.exists(temp_open_phase_card):
+                try: os.unlink(temp_open_phase_card)
+                except Exception: pass
         if temp_card and os.path.exists(temp_card):
             try: os.unlink(temp_card)
             except Exception: pass
@@ -2194,26 +2705,17 @@ def pay_only(card_config_path, *, use_paypal=False, use_gopay=False,
             checkout_url = str(raw.get("url") or "").strip()
             if not checkout_url:
                 raise PaymentError("fresh checkout 未返回可打开的长链接")
-            browser_proxy_info = _prepare_paypal_browser_open_proxy(card_cfg)
-            open_card_config = _checkout_browser_open_config(
+            open_result = _open_paypal_checkout_browser_with_us_retry(
                 card_config_path,
                 card_cfg,
-                proxy_info=browser_proxy_info,
-            )
-            if open_card_config != card_config_path:
-                temp_configs.append(open_card_config)
-            open_result = open_paypal_checkout_browser(
-                open_card_config,
+                card_cfg,
                 checkout_url,
+                team_client=None,
                 timeout=timeout_pay,
+                temp_paths=temp_configs,
             )
             open_status = open_result.get("status", "unknown")
-            if open_status == "checkout_opened":
-                status = "fresh_checkout_opened"
-            elif open_status == "checkout_completed":
-                status = "succeeded"
-            else:
-                status = open_status
+            status = _payment_status_from_checkout_browser_status(open_status)
             open_raw = open_result.get("raw") if isinstance(open_result.get("raw"), dict) else {}
             if open_raw.get("url"):
                 record["payment"]["opened_url"] = open_raw.get("url")
@@ -2332,6 +2834,9 @@ def access_token_only_for_email(card_config_path: str, target_email: str) -> dic
     for key in ("session_token", "csrf_token", "id_token", "cookie_header"):
         if key in auth_result:
             auth_update[key] = str(auth_result.get(key) or "")
+    workspace_id = str((auth_result or {}).get("workspace_id") or "").strip()
+    if workspace_id:
+        auth_update["workspace_id"] = workspace_id
     device_id = str((auth_result or {}).get("device_id") or (auth_result or {}).get("oai_device_id") or "").strip()
     if device_id:
         auth_update["device_id"] = device_id
@@ -2379,6 +2884,59 @@ def access_token_only_targets(card_config_path: str, target_emails: list[str]) -
 # ──────────────────────────────────────────────
 
 
+def _persist_rt_account_metadata(account: dict, row_id: int, refresh_token: str,
+                                 oauth_client_id: str, tokens: dict | None = None) -> tuple[str, str, int]:
+    """After RT capture, persist rotated RT plus ChatGPT account id when recoverable."""
+    account = dict(account or {})
+    latest_rt = str(refresh_token or "").strip()
+    target_row_id = int(row_id or account.get("id") or 0)
+    if not latest_rt or not target_row_id:
+        return "", latest_rt, target_row_id
+    try:
+        token_body = tokens if isinstance(tokens, dict) else _oai_exchange_refresh_to_access_token(
+            latest_rt,
+            client_id=oauth_client_id,
+        )
+        if not isinstance(token_body, dict):
+            token_body = {}
+        rotated_rt = str(token_body.get("refresh_token") or "").strip()
+        if rotated_rt and rotated_rt != latest_rt:
+            identity = _account_identity(account, fallback_email=account.get("email", ""))
+            updated_row_id = get_db().update_latest_registered_account_refresh_token(
+                identity.get("identifier") or identity.get("email") or account.get("email", ""),
+                rotated_rt,
+                identity.get("identifier_type", "email"),
+            )
+            if updated_row_id:
+                latest_rt = rotated_rt
+                target_row_id = updated_row_id
+                print(f"[rt-only] refresh_token 已更新为交换后的最新值 (id={target_row_id})")
+
+        access_token = str(token_body.get("access_token") or "").strip()
+        id_token = str(token_body.get("id_token") or "").strip()
+        if not (access_token or id_token):
+            return "", latest_rt, target_row_id
+
+        from webui.backend.routes.inventory import _account_id_for_credentials_export
+
+        export_account = dict(account)
+        export_account["id"] = target_row_id
+        export_account["refresh_token"] = latest_rt
+        account_id = str(_account_id_for_credentials_export(export_account, access_token, id_token) or "").strip()
+        if account_id:
+            try:
+                stored = get_db().get_registered_account(target_row_id)
+                if not str(stored.get("workspace_id") or "").strip():
+                    get_db().update_registered_account_workspace_id(target_row_id, account_id)
+            except Exception:
+                pass
+            print(f"[rt-only] ✅ chatgpt_account_id 已写库: {account_id}")
+            return account_id, latest_rt, target_row_id
+    except Exception as e:
+        print(f"[rt-only] chatgpt_account_id 补写失败: {type(e).__name__}: {str(e)[:180]}")
+    return "", latest_rt, target_row_id
+
+
 def rt_only_for_email(card_config_path: str, target_email: str, *, email_only: bool = False) -> dict:
     """对单个 email/phone 跑 RT 交换：用 DB 里现有 password/session 走 Codex OAuth
     拿 refresh_token，写回 registered_accounts。不会付款不会改账号 plan。
@@ -2405,10 +2963,6 @@ def rt_only_for_email(card_config_path: str, target_email: str, *, email_only: b
             "email": login_email or target,
             "account_identifier": identity.get("identifier", ""),
         }
-
-    if account.get("refresh_token"):
-        print(f"[rt-only] {display} 已有 refresh_token (len={len(account['refresh_token'])}), 跳过")
-        return {"status": "already_has_rt", "email": login_email, "account_identifier": identity.get("identifier", "")}
 
     # 借 card.py 的 RT 交换函数。card.py top-level 副作用较大但只需 import 一次。
     inserted_card_dir = False
@@ -2452,6 +3006,33 @@ def rt_only_for_email(card_config_path: str, target_email: str, *, email_only: b
     )
     proxy_url = _build_proxy_url_from_cfg(card_cfg.get("proxy"))
     oauth_client_id = _codex_oauth_client_id_from_config(card_cfg)
+    existing_rt = str(account.get("refresh_token") or "").strip()
+    if existing_rt:
+        existing_tokens = {}
+        try:
+            existing_tokens = _oai_exchange_refresh_to_access_token(existing_rt, client_id=oauth_client_id)
+        except Exception:
+            existing_tokens = {}
+        if str((existing_tokens or {}).get("access_token") or "").strip():
+            account_id, latest_rt, row_id = _persist_rt_account_metadata(
+                account,
+                int(account.get("id") or 0),
+                existing_rt,
+                oauth_client_id,
+                tokens=existing_tokens,
+            )
+            print(f"[rt-only] {display} 已有可用 refresh_token (len={len(existing_rt)}), 跳过")
+            result = {
+                "status": "already_has_rt",
+                "email": login_email,
+                "account_identifier": identity.get("identifier", ""),
+                "refresh_token_len": len(latest_rt or existing_rt),
+                "id": row_id,
+            }
+            if account_id:
+                result["chatgpt_account_id"] = account_id
+            return result
+        print(f"[rt-only] {display} 现有 refresh_token 已失效，重新获取")
     tried_icloud_emails: set[str] = set()
     current_account = login_account
     rt = ""
@@ -2524,15 +3105,24 @@ def rt_only_for_email(card_config_path: str, target_email: str, *, email_only: b
         if not row_id:
             print(f"[rt-only] UPDATE 0 行（id={row_id}），写库未生效")
             return {"status": "update_zero", "email": login_email, "id": row_id}
-        print(f"[rt-only] ✅ {display} refresh_token 已写库 (len={len(rt)} id={row_id})")
-        return {
+        account_id, latest_rt, row_id = _persist_rt_account_metadata(
+            storage_account,
+            row_id,
+            rt,
+            oauth_client_id,
+        )
+        print(f"[rt-only] ✅ {display} refresh_token 已写库 (len={len(latest_rt or rt)} id={row_id})")
+        result = {
             "status": "succeeded",
             "email": login_email,
             "account_identifier": identity.get("identifier", ""),
             "account_identifier_type": identity.get("identifier_type", "email"),
-            "refresh_token_len": len(rt),
+            "refresh_token_len": len(latest_rt or rt),
             "id": row_id,
         }
+        if account_id:
+            result["chatgpt_account_id"] = account_id
+        return result
     except Exception as e:
         print(f"[rt-only] 拿到 RT 但写库失败: {e}")
         return {"status": "write_failed", "email": login_email, "error": str(e)[:200]}
@@ -4503,6 +5093,18 @@ def _oai_exchange_refresh_to_access_token(refresh_token: str,
         raise RuntimeError(f"refresh_token 交换失败 http={e.code} body={body}") from e
 
 
+def _is_refresh_token_usable(refresh_token: str, client_id: str = _OAI_CODEX_CLIENT_ID) -> bool:
+    """Probe whether a stored refresh_token still exchanges into a live access_token."""
+    rt = str(refresh_token or "").strip()
+    if not rt:
+        return False
+    try:
+        body = _oai_exchange_refresh_to_access_token(rt, client_id=client_id)
+    except Exception:
+        return False
+    return bool(str((body or {}).get("access_token") or "").strip())
+
+
 def _oai_team_id_from_access_token(access_token: str) -> str:
     """解 access_token JWT → chatgpt_account_id（= workspace id）。"""
     import base64 as _b64
@@ -5094,6 +5696,7 @@ def free_register_loop(card_config_path, cardw_config_path=None, count: int = 0)
     if _client_id and not os.environ.get("OAUTH_CODEX_CLIENT_ID"):
         os.environ["OAUTH_CODEX_CLIENT_ID"] = _client_id
         print(f"[free] 自动设 OAUTH_CODEX_CLIENT_ID = {_client_id}")
+    metadata_oauth_client_id = _codex_oauth_client_id_for_refresh_exchange(card_cfg)
 
     # 域池
     pool = _build_domain_pool_from_cardw(cardw_path)
@@ -5184,6 +5787,20 @@ def free_register_loop(card_config_path, cardw_config_path=None, count: int = 0)
                 print(f"[free] [{iteration}] register {email} → succeeded rt_len={len(rt)}")
                 row_id = _store_refresh_token_for_account(reg, email, rt)
                 if row_id:
+                    account_id, latest_rt, row_id = _persist_rt_account_metadata(
+                        reg,
+                        row_id,
+                        rt,
+                        metadata_oauth_client_id,
+                    )
+                    if latest_rt and latest_rt != rt:
+                        rt = latest_rt
+                        reg = dict(reg)
+                        reg["refresh_token"] = rt
+                    if account_id:
+                        # Keep the in-memory account aligned for any immediate CPA import/logging.
+                        reg = dict(reg)
+                        reg["workspace_id"] = account_id
                     print(f"[free] [{iteration}] refresh_token 已写入账号池 id={row_id}")
                 _set_account_oauth_status(email, "succeeded")
                 if cpa_cfg.get("enabled"):
@@ -5235,6 +5852,7 @@ def free_backfill_rt_loop(card_config_path, cardw_config_path=None):
     if _client_id and not os.environ.get("OAUTH_CODEX_CLIENT_ID"):
         os.environ["OAUTH_CODEX_CLIENT_ID"] = _client_id
         print(f"[free] 自动设 OAUTH_CODEX_CLIENT_ID = {_client_id}")
+    metadata_oauth_client_id = _codex_oauth_client_id_for_refresh_exchange(card_cfg)
 
     accounts = _load_registered_accounts()
     if not accounts:
@@ -5290,6 +5908,20 @@ def free_backfill_rt_loop(card_config_path, cardw_config_path=None):
             print(f"[free] [{i}/{len(todo)}] backfill {email} → succeeded rt_len={len(rt)}")
             row_id = _store_refresh_token_for_account(acc, email, rt)
             if row_id:
+                account_id, latest_rt, row_id = _persist_rt_account_metadata(
+                    acc,
+                    row_id,
+                    rt,
+                    metadata_oauth_client_id,
+                )
+                if latest_rt and latest_rt != rt:
+                    rt = latest_rt
+                    acc = dict(acc)
+                    acc["refresh_token"] = rt
+                if account_id:
+                    # Keep the in-memory account aligned for the immediate CPA import.
+                    acc = dict(acc)
+                    acc["workspace_id"] = account_id
                 print(f"[free] [{i}/{len(todo)}] refresh_token 已写入账号池 id={row_id}")
             _set_account_oauth_status(email, "succeeded")
             if cpa_cfg.get("enabled"):

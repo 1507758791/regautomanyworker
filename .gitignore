@@ -20,6 +20,15 @@ webui/whatsapp_relay/baileys-gopay/
 
 # 运行时产物（账号凭证 / 支付结果 / 日志 / 域池状态 / CF API token）
 output/
+outputs/
+CTF-reg/outputs/
+instances/*/output/
+
+# PayPal checkout 临时浏览器 profile/cache（可再生成，容易膨胀到数十 GB）
+CTF-pay/paypal_link_open_persist/cache2/
+CTF-pay/paypal_link_open_persist/startupCache/
+output/paypal_link_open_profiles/
+instances/*/output/paypal_link_open_profiles/
 
 # 外部导入工具/账号池（含第三方项目、邮箱凭据、SQLite、浏览器态）
 external/

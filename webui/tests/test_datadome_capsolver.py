@@ -140,6 +140,7 @@ def test_runtime_clamps_max_retries_and_timeouts():
     assert rt["max_retries"] == 10
     assert rt["poll_interval_ms"] == 500
     assert rt["poll_timeout_s"] == 600
+    assert rt["page_retry_timeout_s"] == 30
 
 
 def test_runtime_missing_api_key_disables():
@@ -197,6 +198,30 @@ def test_background_module_embeds_runtime_and_uses_datadomeslidertask():
     # runtime is embedded literally so background can reach it without IO.
     runtime_payload = json.dumps(rt, ensure_ascii=True)
     assert runtime_payload in js
+
+
+def test_background_module_refreshes_page_when_capsolver_stalls_or_fails():
+    rt = {
+        "enabled": True,
+        "api_url": "https://api.capsolver.com",
+        "api_key": "CAP-TEST",
+        "app_id": "",
+        "proxy": "p.example.com:80:u:p",
+        "user_agent": "Mozilla/5.0 (...)",
+        "max_retries": 3,
+        "poll_interval_ms": 2500,
+        "poll_timeout_s": 120,
+        "page_retry_timeout_s": 30,
+        "target_hosts": ["paypal.com"],
+    }
+    js = card._firefox_datadome_background_module(rt)
+
+    assert "page_retry_timeout_s" in js
+    assert "AbortController" in js
+    assert "solve_timeout_30s" in js
+    assert "refreshDatadomePageForRetry" in js
+    assert "browser.tabs.reload(tabId, { bypassCache: true })" in js
+    assert "datadomeTabRetryState.delete(tabId)" in js
 
 
 def test_background_module_registers_webrequest_listener():
@@ -283,12 +308,21 @@ def test_extension_skips_datadome_when_disabled(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_user_prefs_writes_useragent_override_when_datadome_enabled(tmp_path):
+def test_user_prefs_writes_useragent_override_when_datadome_enabled(monkeypatch, tmp_path):
     profile = tmp_path / "p"
     dd = {
         "enabled": True,
         "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
     }
+
+    class FakeSocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(card.socket, "create_connection", lambda *_args, **_kwargs: FakeSocket())
     card._write_firefox_user_prefs(str(profile), "socks5://127.0.0.1:18899", datadome_cfg=dd)
     prefs_text = (profile / "user.js").read_text(encoding="utf-8")
     assert 'user_pref("general.useragent.override"' in prefs_text
@@ -296,8 +330,17 @@ def test_user_prefs_writes_useragent_override_when_datadome_enabled(tmp_path):
     assert 'user_pref("privacy.resistFingerprinting", false);' in prefs_text
 
 
-def test_user_prefs_skips_useragent_override_when_datadome_disabled(tmp_path):
+def test_user_prefs_skips_useragent_override_when_datadome_disabled(monkeypatch, tmp_path):
     profile = tmp_path / "p"
+
+    class FakeSocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(card.socket, "create_connection", lambda *_args, **_kwargs: FakeSocket())
     card._write_firefox_user_prefs(str(profile), "socks5://127.0.0.1:18899", datadome_cfg=None)
     prefs_text = (profile / "user.js").read_text(encoding="utf-8")
     assert 'general.useragent.override' not in prefs_text

@@ -187,6 +187,274 @@ def _install_protocol_usms8_add_phone_handler(_flow):
     assert result["mail_proxy"] == ""
 
 
+def test_protocol_register_can_keep_phase_one_proxy(tmp_path, monkeypatch):
+    _reset_db(tmp_path, monkeypatch)
+    auth_dir = tmp_path / "CTF-reg"
+    card_dir = tmp_path / "CTF-pay"
+    auth_dir.mkdir()
+    card_dir.mkdir()
+    cfg = tmp_path / "reg.json"
+    cfg.write_text(json.dumps({"proxy": "socks5://127.0.0.1:18898"}), encoding="utf-8")
+    (auth_dir / "config.py").write_text(
+        """
+import json
+class Mail:
+    catch_all_domain = ""
+class Config:
+    @classmethod
+    def from_file(cls, path):
+        data = json.load(open(path, encoding="utf-8"))
+        cfg = cls()
+        cfg.proxy = data.get("proxy", "")
+        cfg.mail = Mail()
+        return cfg
+""",
+        encoding="utf-8",
+    )
+    (auth_dir / "mail_provider.py").write_text(
+        """
+class MailProvider:
+    def __init__(self, _domain, proxy=""):
+        self.proxy = proxy
+        self.current_email = ""
+    def mark_registration_result(self, *_args, **_kwargs):
+        pass
+""",
+        encoding="utf-8",
+    )
+    (auth_dir / "auth_flow.py").write_text(
+        """
+class Result:
+    email = "new@example.com"
+    def __init__(self, auth_proxy, mail_proxy):
+        self.auth_proxy = auth_proxy
+        self.mail_proxy = mail_proxy
+    def to_dict(self):
+        return {"email": self.email, "auth_proxy": self.auth_proxy, "mail_proxy": self.mail_proxy}
+class AuthFlow:
+    def __init__(self, cfg):
+        self.proxy = cfg.proxy
+    def run_register(self, mail):
+        return Result(self.proxy, mail.proxy)
+""",
+        encoding="utf-8",
+    )
+    (card_dir / "card.py").write_text(
+        """
+def _install_protocol_usms8_add_phone_handler(_flow):
+    return None
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(pipeline, "CARDW_DIR", auth_dir)
+    monkeypatch.setattr(pipeline, "CARD_DIR", card_dir)
+    monkeypatch.setenv("WEBUI_REG_MODE", "protocol")
+
+    result = pipeline.register(str(cfg), keep_config_proxy=True)
+
+    assert result["auth_proxy"] == "socks5://127.0.0.1:18898"
+    assert result["mail_proxy"] == "socks5://127.0.0.1:18898"
+
+
+def test_first_phase_webshare_jp_proxy_is_written_to_temp_configs(tmp_path, monkeypatch):
+    cardw = tmp_path / "reg.json"
+    cardw.write_text(json.dumps({"proxy": ""}), encoding="utf-8")
+    card = tmp_path / "card.json"
+    card_cfg = {
+        "proxy": "",
+        "webshare": {
+            "enabled": True,
+            "api_key": "webshare-key",
+            "phase1_country": "JP",
+            "gost_listen_port": 18898,
+        },
+        "fresh_checkout": {
+            "proxy": "",
+            "auth": {
+                "auto_register": {
+                    "config_path": str(cardw),
+                    "use_ctf_proxy": True,
+                }
+            },
+        },
+    }
+    card.write_text(json.dumps(card_cfg), encoding="utf-8")
+    scanned = {"count": 0}
+
+    class FakeWebshareClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        def get_current_proxy(self):
+            return {"valid": True, "country_code": "US", "proxy_address": "198.51.100.2"}
+
+        def iter_proxies(self, page_size=100, max_pages=10):
+            scanned["count"] += 1
+            yield {"valid": True, "country_code": "US", "proxy_address": "198.51.100.2", "port": 6112}
+            yield {
+                "valid": True,
+                "country_code": "JP",
+                "proxy_address": "203.0.113.10",
+                "port": 12345,
+                "username": "u",
+                "password": "p",
+            }
+
+    monkeypatch.setattr(pipeline, "WebshareClient", FakeWebshareClient)
+    monkeypatch.setattr(pipeline, "_rotate_webshare_ip", lambda *args, **kwargs: pytest.fail("phase one must scan the pool, not refresh"))
+    monkeypatch.setattr(pipeline, "_ensure_gost_alive", lambda *args, **kwargs: False)
+    monkeypatch.setattr(pipeline, "_restart_gost_from_webshare_proxy", lambda *args, **kwargs: True)
+
+    proxy_info = pipeline._prepare_paypal_link_only_proxy(card_cfg)
+    reg_temp = pipeline._first_phase_register_config(str(cardw), card_cfg)
+    checkout_temp = pipeline._first_phase_checkout_config(str(card), card_cfg, cardw_config_path=str(cardw))
+
+    reg_data = json.loads(Path(reg_temp).read_text(encoding="utf-8"))
+    checkout_data = json.loads(Path(checkout_temp).read_text(encoding="utf-8"))
+    auto_register = checkout_data["fresh_checkout"]["auth"]["auto_register"]
+    nested_reg_data = json.loads(Path(auto_register["config_path"]).read_text(encoding="utf-8"))
+
+    assert scanned["count"] == 1
+    assert proxy_info["country_code"] == "JP"
+    assert reg_data["proxy"] == "socks5://127.0.0.1:18898"
+    assert checkout_data["proxy"] == "socks5://127.0.0.1:18898"
+    assert checkout_data["fresh_checkout"]["proxy"] == "socks5://127.0.0.1:18898"
+    assert nested_reg_data["proxy"] == "socks5://127.0.0.1:18898"
+
+
+def test_first_phase_webshare_continues_after_one_jp_relay_error(monkeypatch):
+    card_cfg = {
+        "webshare": {
+            "enabled": True,
+            "api_key": "webshare-key",
+            "phase1_country": "JP",
+            "gost_listen_port": 18898,
+        },
+    }
+    attempts = []
+
+    class FakeWebshareClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        def get_current_proxy(self):
+            return {"valid": True, "country_code": "US", "proxy_address": "198.51.100.2"}
+
+        def iter_proxies(self, page_size=100, max_pages=10):
+            yield {
+                "valid": True,
+                "country_code": "JP",
+                "proxy_address": "203.0.113.10",
+                "port": 12345,
+                "username": "u1",
+                "password": "p1",
+            }
+            yield {
+                "valid": True,
+                "country_code": "JP",
+                "proxy_address": "203.0.113.11",
+                "port": 12346,
+                "username": "u2",
+                "password": "p2",
+            }
+
+    def fake_restart(candidate, *_args, **_kwargs):
+        attempts.append(candidate["proxy_address"])
+        if candidate["proxy_address"] == "203.0.113.10":
+            raise RuntimeError("Remote end closed connection without response")
+        return True
+
+    monkeypatch.setattr(pipeline, "WebshareClient", FakeWebshareClient)
+    monkeypatch.setattr(pipeline, "_ensure_gost_alive", lambda *args, **kwargs: False)
+    monkeypatch.setattr(pipeline, "_restart_gost_from_webshare_proxy", fake_restart)
+
+    proxy_info = pipeline._prepare_paypal_link_only_proxy(card_cfg)
+
+    assert proxy_info["proxy_address"] == "203.0.113.11"
+    assert attempts == ["203.0.113.10", "203.0.113.11"]
+
+
+def test_first_phase_webshare_reports_scan_failure_instead_of_missing_jp(monkeypatch):
+    card_cfg = {
+        "webshare": {
+            "enabled": True,
+            "api_key": "webshare-key",
+            "phase1_country": "JP",
+            "gost_listen_port": 18898,
+        },
+    }
+
+    class FakeWebshareClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        def get_current_proxy(self):
+            return {"valid": True, "country_code": "US", "proxy_address": "198.51.100.2"}
+
+        def iter_proxies(self, page_size=100, max_pages=10):
+            raise RuntimeError("Remote end closed connection without response")
+            yield
+
+    monkeypatch.setattr(pipeline, "WebshareClient", FakeWebshareClient)
+    monkeypatch.setattr(pipeline, "_ensure_gost_alive", lambda *args, **kwargs: False)
+
+    with pytest.raises(RuntimeError) as exc:
+        pipeline._prepare_paypal_link_only_proxy(card_cfg)
+
+    msg = str(exc.value)
+    assert "扫描 Webshare 代理池失败" in msg
+    assert "Remote end closed connection without response" in msg
+    assert "没有可用节点" not in msg
+
+
+def test_first_phase_webshare_reports_found_jp_when_all_relays_fail(monkeypatch):
+    card_cfg = {
+        "webshare": {
+            "enabled": True,
+            "api_key": "webshare-key",
+            "phase1_country": "JP",
+            "gost_listen_port": 18898,
+        },
+    }
+
+    class FakeWebshareClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        def get_current_proxy(self):
+            return {"valid": True, "country_code": "US", "proxy_address": "198.51.100.2"}
+
+        def iter_proxies(self, page_size=100, max_pages=10):
+            yield {
+                "valid": True,
+                "country_code": "JP",
+                "proxy_address": "203.0.113.10",
+                "port": 12345,
+                "username": "u1",
+                "password": "p1",
+            }
+            yield {
+                "valid": True,
+                "country_code": "JP",
+                "proxy_address": "203.0.113.11",
+                "port": 12346,
+                "username": "u2",
+                "password": "p2",
+            }
+
+    monkeypatch.setattr(pipeline, "WebshareClient", FakeWebshareClient)
+    monkeypatch.setattr(pipeline, "_ensure_gost_alive", lambda *args, **kwargs: False)
+    monkeypatch.setattr(pipeline, "_restart_gost_from_webshare_proxy", lambda *args, **kwargs: False)
+
+    with pytest.raises(RuntimeError) as exc:
+        pipeline._prepare_paypal_link_only_proxy(card_cfg)
+
+    msg = str(exc.value)
+    assert "找到 2 个池内 JP 节点" in msg
+    assert "gost 中继/探活全部失败" in msg
+    assert "没有可用节点" not in msg
+
+
 def test_register_marks_outlook_account_used_from_child_result(tmp_path, monkeypatch):
     _reset_db(tmp_path, monkeypatch)
     cfg = tmp_path / "reg.json"
@@ -254,6 +522,282 @@ def test_register_releases_outlook_account_when_child_fails(tmp_path, monkeypatc
     state = outlook_otp_config.load_state()
     assert state["accounts"][0]["status"] == "available"
     assert "注册失败" in state["accounts"][0]["last_error"]
+
+
+def test_register_recovers_existing_outlook_account_before_retry(tmp_path, monkeypatch):
+    _reset_db(tmp_path, monkeypatch)
+    cfg = tmp_path / "reg.json"
+    cfg.write_text("{}", encoding="utf-8")
+    outlook_otp_config.save_accounts_text(
+        "taken@outlook.com----pw----client-id----refresh-token\n"
+        "next@outlook.com----pw----client-id-2----refresh-token-2",
+        enabled=True,
+    )
+    calls = {"count": 0}
+
+    class FakeProc:
+        def __init__(self, cmd, **kwargs):
+            calls["count"] += 1
+            script = cmd[cmd.index("-c") + 1]
+            if calls["count"] == 1:
+                self.stdout = [
+                    "OUTLOOK_OTP_ACCOUNT_EMAIL=taken@outlook.com\n",
+                    (
+                        'LOCALAUTH_ACCOUNT_UNUSABLE_JSON={"email":"taken@outlook.com",'
+                        '"error":"创建账户失败: 400 - {\\"code\\":\\"user_already_exists\\"}"}\n'
+                    ),
+                ]
+            elif "run_protocol_login" in script:
+                self.stdout = [
+                    'LOCALAUTH_RESULT_JSON={"email":"taken@outlook.com","password":"pw",'
+                    '"session_token":"sess-existing","access_token":"at-existing",'
+                    '"device_id":"did-existing"}\n',
+                ]
+            else:
+                self.stdout = [
+                    "OUTLOOK_OTP_ACCOUNT_EMAIL=next@outlook.com\n",
+                    'LOCALAUTH_RESULT_JSON={"email":"next@outlook.com","session_token":"sess","access_token":"at"}\n',
+                ]
+            self.returncode = 0
+
+        def wait(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
+    monkeypatch.setattr(pipeline.subprocess, "Popen", FakeProc)
+
+    result = pipeline.register(str(cfg))
+
+    assert result["email"] == "taken@outlook.com"
+    assert result["session_token"] == "sess-existing"
+    assert calls["count"] == 2
+    state = outlook_otp_config.load_state()
+    assert state["accounts"][0]["status"] == "used"
+    assert state["accounts"][1]["status"] == "available"
+    account = get_db().find_latest_registered_account("taken@outlook.com")
+    assert account["password"] == "pw"
+    assert account["session_token"] == "sess-existing"
+
+
+def test_existing_outlook_recovery_disables_refresh_token_oauth_env(tmp_path, monkeypatch):
+    _reset_db(tmp_path, monkeypatch)
+    cfg = tmp_path / "reg.json"
+    cfg.write_text("{}", encoding="utf-8")
+    captured = {}
+
+    class FakeProc:
+        def __init__(self, _cmd, **kwargs):
+            captured["env"] = kwargs.get("env") or {}
+            self.stdout = [
+                'LOCALAUTH_RESULT_JSON={"email":"taken@outlook.com",'
+                '"session_token":"sess-existing","access_token":"at-existing"}\n',
+            ]
+            self.returncode = 0
+
+        def wait(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
+    monkeypatch.setenv("OAUTH_REFRESH_ONLY", "1")
+    monkeypatch.setenv("OAUTH_CODEX_RT_BEFORE_CALLBACK", "1")
+    monkeypatch.setenv("OAUTH_CODEX_RT_EXCHANGE", "1")
+    monkeypatch.setattr(pipeline.subprocess, "Popen", FakeProc)
+
+    result = pipeline._recover_existing_outlook_account(
+        "taken@outlook.com",
+        cardw_config_path=str(cfg),
+        python=sys.executable,
+        timeout=30,
+        keep_config_proxy=False,
+    )
+
+    assert result["session_token"] == "sess-existing"
+    assert captured["env"]["OAUTH_REFRESH_ONLY"] == "0"
+    assert captured["env"]["OAUTH_CODEX_RT_BEFORE_CALLBACK"] == "0"
+    assert captured["env"]["OAUTH_CODEX_RT_EXCHANGE"] == "0"
+
+
+def test_register_does_not_recover_when_local_db_already_has_identity(tmp_path, monkeypatch):
+    _reset_db(tmp_path, monkeypatch)
+    cfg = tmp_path / "reg.json"
+    cfg.write_text("{}", encoding="utf-8")
+    get_db().add_registered_account({
+        "email": "taken@outlook.com",
+        "password": "old-pw",
+        "session_token": "old-sess",
+    })
+    outlook_otp_config.save_accounts_text(
+        "taken@outlook.com----pw----client-id----refresh-token\n"
+        "next@outlook.com----pw----client-id-2----refresh-token-2",
+        enabled=True,
+    )
+    calls = {"register": 0, "login": 0}
+
+    class FakeProc:
+        def __init__(self, cmd, **kwargs):
+            script = cmd[cmd.index("-c") + 1]
+            if "run_protocol_login" in script:
+                calls["login"] += 1
+                self.stdout = [
+                    'LOCALAUTH_RESULT_JSON={"email":"taken@outlook.com","session_token":"new-sess"}\n',
+                ]
+                self.returncode = 0
+                return
+            calls["register"] += 1
+            if calls["register"] == 1:
+                self.stdout = [
+                    "OUTLOOK_OTP_ACCOUNT_EMAIL=taken@outlook.com\n",
+                    (
+                        'LOCALAUTH_ACCOUNT_UNUSABLE_JSON={"email":"taken@outlook.com",'
+                        '"error":"创建账户失败: 400 - {\\"code\\":\\"user_already_exists\\"}"}\n'
+                    ),
+                ]
+            else:
+                self.stdout = [
+                    "OUTLOOK_OTP_ACCOUNT_EMAIL=next@outlook.com\n",
+                    'LOCALAUTH_RESULT_JSON={"email":"next@outlook.com","session_token":"sess","access_token":"at"}\n',
+                ]
+            self.returncode = 0
+
+        def wait(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
+    monkeypatch.setattr(pipeline.subprocess, "Popen", FakeProc)
+
+    result = pipeline.register(str(cfg))
+
+    assert result["email"] == "next@outlook.com"
+    assert calls["login"] == 0
+    state = outlook_otp_config.load_state()
+    assert state["accounts"][0]["status"] == "failed"
+    assert state["accounts"][1]["status"] == "used"
+    account = get_db().find_latest_registered_account("taken@outlook.com")
+    assert account["session_token"] == "old-sess"
+
+
+def test_register_does_not_recover_when_local_db_already_has_phone_identity(tmp_path, monkeypatch):
+    _reset_db(tmp_path, monkeypatch)
+    cfg = tmp_path / "reg.json"
+    cfg.write_text("{}", encoding="utf-8")
+    get_db().add_registered_account({
+        "email": "phone-15551234567@phone.local",
+        "signup_method": "phone",
+        "account_identifier_type": "phone",
+        "account_identifier": "+15551234567",
+        "phone_number": "+15551234567",
+        "session_token": "old-phone-sess",
+    })
+    outlook_otp_config.save_accounts_text(
+        "taken@outlook.com----pw----client-id----refresh-token\n"
+        "next@outlook.com----pw----client-id-2----refresh-token-2",
+        enabled=True,
+    )
+    calls = {"register": 0, "login": 0}
+
+    class FakeProc:
+        def __init__(self, cmd, **kwargs):
+            script = cmd[cmd.index("-c") + 1]
+            if "run_protocol_login" in script:
+                calls["login"] += 1
+                self.stdout = [
+                    'LOCALAUTH_RESULT_JSON={"email":"taken@outlook.com","session_token":"new-sess"}\n',
+                ]
+                self.returncode = 0
+                return
+            calls["register"] += 1
+            if calls["register"] == 1:
+                self.stdout = [
+                    "OUTLOOK_OTP_ACCOUNT_EMAIL=taken@outlook.com\n",
+                    (
+                        'LOCALAUTH_ACCOUNT_UNUSABLE_JSON={"email":"taken@outlook.com",'
+                        '"account_identifier_type":"phone","account_identifier":"+15551234567",'
+                        '"phone_number":"+15551234567",'
+                        '"error":"创建账户失败: 400 - {\\"code\\":\\"user_already_exists\\"}"}\n'
+                    ),
+                ]
+            else:
+                self.stdout = [
+                    "OUTLOOK_OTP_ACCOUNT_EMAIL=next@outlook.com\n",
+                    'LOCALAUTH_RESULT_JSON={"email":"next@outlook.com","session_token":"sess","access_token":"at"}\n',
+                ]
+            self.returncode = 0
+
+        def wait(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
+    monkeypatch.setattr(pipeline.subprocess, "Popen", FakeProc)
+
+    result = pipeline.register(str(cfg))
+
+    assert result["email"] == "next@outlook.com"
+    assert calls["login"] == 0
+    state = outlook_otp_config.load_state()
+    assert state["accounts"][0]["status"] == "failed"
+    assert state["accounts"][1]["status"] == "used"
+    account = get_db().find_latest_registered_account_by_identifier("+15551234567", "phone")
+    assert account["session_token"] == "old-phone-sess"
+
+
+def test_register_retries_next_account_when_existing_recovery_fails(tmp_path, monkeypatch):
+    _reset_db(tmp_path, monkeypatch)
+    cfg = tmp_path / "reg.json"
+    cfg.write_text("{}", encoding="utf-8")
+    outlook_otp_config.save_accounts_text(
+        "taken@outlook.com----pw----client-id----refresh-token\n"
+        "next@outlook.com----pw----client-id-2----refresh-token-2",
+        enabled=True,
+    )
+    calls = {"count": 0}
+
+    class FakeProc:
+        def __init__(self, cmd, **kwargs):
+            calls["count"] += 1
+            script = cmd[cmd.index("-c") + 1]
+            if calls["count"] == 1:
+                self.stdout = [
+                    "OUTLOOK_OTP_ACCOUNT_EMAIL=taken@outlook.com\n",
+                    (
+                        'LOCALAUTH_ACCOUNT_UNUSABLE_JSON={"email":"taken@outlook.com",'
+                        '"error":"创建账户失败: 400 - {\\"code\\":\\"user_already_exists\\"}"}\n'
+                    ),
+                ]
+                self.returncode = 0
+                return
+            if "run_protocol_login" in script:
+                self.stdout = ["existing login failed\n"]
+                self.returncode = 1
+                return
+            self.stdout = [
+                "OUTLOOK_OTP_ACCOUNT_EMAIL=next@outlook.com\n",
+                'LOCALAUTH_RESULT_JSON={"email":"next@outlook.com","session_token":"sess","access_token":"at"}\n',
+            ]
+            self.returncode = 0
+
+        def wait(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
+    monkeypatch.setattr(pipeline.subprocess, "Popen", FakeProc)
+
+    result = pipeline.register(str(cfg))
+
+    assert result["email"] == "next@outlook.com"
+    assert calls["count"] == 3
+    state = outlook_otp_config.load_state()
+    assert state["accounts"][0]["status"] == "failed"
+    assert state["accounts"][1]["status"] == "used"
 
 
 def test_parent_cleanup_releases_recent_outlook_account_when_child_did_not_print_email(tmp_path, monkeypatch):
@@ -567,8 +1111,9 @@ def test_selected_pay_only_dual_backup_logs_in_then_opens_checkout(tmp_path, mon
 
     assert result["ok"] == 1
     assert [item[0] for item in calls] == ["prepare_system", "pay", "prepare_us", "open"]
-    assert calls[1][2]["proxy"] == ""
-    assert calls[1][2]["fresh_checkout"]["proxy"] == ""
+    assert calls[1][2]["proxy"] == "socks5://127.0.0.1:18898"
+    assert calls[1][2]["fresh_checkout"]["proxy"] == "socks5://127.0.0.1:18898"
+    assert calls[1][2]["fresh_checkout"]["auth"]["auto_register"]["use_ctf_proxy"] is True
     pay_kwargs = calls[1][3]
     assert pay_kwargs["fresh_only"] is True
     assert pay_kwargs["manual_login_email"] == "selected@example.com"
@@ -603,7 +1148,7 @@ def test_selected_pay_only_marks_paid_after_chatgpt_redirect(tmp_path, monkeypat
 
     monkeypatch.setattr(pipeline, "pay", fake_pay)
     monkeypatch.setattr(pipeline, "_prepare_paypal_link_only_proxy", lambda _cfg, team_client=None: {})
-    monkeypatch.setattr(pipeline, "_prepare_paypal_browser_open_proxy", lambda _cfg: {})
+    monkeypatch.setattr(pipeline, "_prepare_paypal_browser_open_proxy", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(pipeline, "open_paypal_checkout_browser", fake_open)
     monkeypatch.setattr(pipeline, "_append_result", appended.append)
 
@@ -620,6 +1165,63 @@ def test_selected_pay_only_marks_paid_after_chatgpt_redirect(tmp_path, monkeypat
     assert appended[0]["payment"]["status"] == "succeeded"
     assert appended[0]["payment"]["email"] == "selected@example.com"
     assert appended[0]["payment"]["opened_url"] == "https://chatgpt.com/"
+
+
+def test_selected_pay_only_timeout_marks_account_and_continues_next(tmp_path, monkeypatch):
+    db = _reset_db(tmp_path, monkeypatch)
+    for email in ("first@example.com", "second@example.com"):
+        db.add_registered_account({
+            "email": email,
+            "password": "secret-pass",
+            "session_token": "old-session",
+            "access_token": "old-access",
+            "device_id": "old-device",
+        })
+    card_config = tmp_path / "config.paypal.json"
+    card_config.write_text(json.dumps({
+        "fresh_checkout": {"auth": {"auto_register": {}}},
+    }), encoding="utf-8")
+    appended = []
+    open_calls = []
+
+    def fake_pay(_config_path, **_kwargs):
+        return {"status": "fresh_checkout_generated", "raw": {"url": "https://pay.openai.com/c/pay/cs_live_long"}}
+
+    def fake_open(_config_path, checkout_url, **_kwargs):
+        open_calls.append(checkout_url)
+        if len(open_calls) == 1:
+            return {
+                "status": "checkout_browser_timeout",
+                "raw": {
+                    "state": "checkout_browser_timeout",
+                    "reason": "超时pay失败,请重试",
+                    "url": checkout_url,
+                },
+            }
+        return {"status": "checkout_completed", "raw": {"url": "https://chatgpt.com/", "input_url": checkout_url}}
+
+    monkeypatch.setattr(pipeline, "pay", fake_pay)
+    monkeypatch.setattr(pipeline, "_prepare_paypal_link_only_proxy", lambda _cfg, team_client=None: {})
+    monkeypatch.setattr(pipeline, "_prepare_paypal_browser_open_proxy", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(pipeline, "open_paypal_checkout_browser", fake_open)
+    monkeypatch.setattr(pipeline, "_append_result", appended.append)
+
+    result = pipeline.pay_only_targets(
+        str(card_config),
+        ["first@example.com", "second@example.com"],
+        use_paypal=True,
+        fresh_only=True,
+        open_checkout_browser=True,
+    )
+
+    assert result["ok"] == 1
+    assert result["fail"] == 1
+    assert result["results"][0]["result"]["status"] == "超时pay失败,请重试"
+    assert result["results"][1]["result"]["status"] == "succeeded"
+    assert appended[0]["payment"]["status"] == "超时pay失败,请重试"
+    assert appended[0]["payment"]["email"] == "first@example.com"
+    assert appended[1]["payment"]["status"] == "succeeded"
+    assert len(open_calls) == 2
 
 
 def test_cpa_import_falls_back_to_access_token_without_refresh_token(tmp_path, monkeypatch):
@@ -827,6 +1429,84 @@ def test_free_register_loop_writes_successful_refresh_token_to_inventory(tmp_pat
     account = db.find_latest_registered_account("fresh@example.com")
     assert account["refresh_token"] == "rt-fresh"
     assert sleeps == [2, 5]
+
+
+def test_free_register_loop_persists_chatgpt_account_id_after_phone_rt(tmp_path, monkeypatch):
+    db = _reset_db(tmp_path, monkeypatch)
+    card_cfg = tmp_path / "card.json"
+    cardw_cfg = tmp_path / "reg.json"
+    card_cfg.write_text("{}", encoding="utf-8")
+    cardw_cfg.write_text("{}", encoding="utf-8")
+    registered = {
+        "ts": "2026-05-12T13:00:00+00:00",
+        "email": "bound-phone@example.com",
+        "password": "fresh-pass",
+        "session_token": "sess",
+        "access_token": "at",
+        "device_id": "dev",
+        "signup_method": "phone",
+        "account_identifier_type": "phone",
+        "account_identifier": "+15551234567",
+        "phone_number": "+15551234567",
+        "bound_email": "bound-phone@example.com",
+    }
+    cpa_calls = []
+
+    def fake_register(_config_path):
+        # Phone registration enters inventory before the separate Codex RT pass.
+        db.add_registered_account(dict(registered))
+        return dict(registered)
+
+    def fake_account_id(account, access_token, id_token):
+        assert account["refresh_token"] == "rt-rotated"
+        assert access_token == "access-phone"
+        db.update_registered_account_workspace_id(account["id"], "acct-phone-free")
+        return "acct-phone-free"
+
+    def fake_cpa(email, sid, cpa_cfg, *, refresh_token="", is_free=False, account=None):
+        cpa_calls.append({
+            "email": email,
+            "refresh_token": refresh_token,
+            "is_free": is_free,
+            "account_identifier_type": (account or {}).get("account_identifier_type"),
+        })
+        return "ok"
+
+    monkeypatch.setattr(pipeline, "_read_card_cfg", lambda _path: {
+        "cpa": {"enabled": True, "oauth_client_id": "codex-client"},
+        "mail": {},
+        "proxy": "",
+    })
+    monkeypatch.setattr(pipeline, "_load_cardw_path_from_card_cfg", lambda *_args, **_kwargs: str(cardw_cfg))
+    monkeypatch.setattr(pipeline, "_ensure_gost_alive", lambda _cfg: None)
+    monkeypatch.setattr(pipeline, "_build_domain_pool_from_cardw", lambda _path: None)
+    monkeypatch.setattr(pipeline, "register", fake_register)
+    monkeypatch.setattr(pipeline, "_exchange_rt_with_classification", lambda *_args, **_kwargs: ("rt-phone", ""))
+    monkeypatch.setattr(
+        pipeline,
+        "_oai_exchange_refresh_to_access_token",
+        lambda rt, client_id="": {
+            "access_token": "access-phone",
+            "refresh_token": "rt-rotated",
+        } if rt == "rt-phone" and client_id == "codex-client" else {},
+    )
+    import webui.backend.routes.inventory as inventory_route
+
+    monkeypatch.setattr(inventory_route, "_account_id_for_credentials_export", fake_account_id, raising=False)
+    monkeypatch.setattr(pipeline, "_cpa_import_after_team", fake_cpa)
+    monkeypatch.setattr(pipeline.time, "sleep", lambda _seconds: None)
+
+    pipeline.free_register_loop(str(card_cfg), count=1)
+
+    account = db.find_latest_registered_account_by_identifier("+15551234567", "phone")
+    assert account["refresh_token"] == "rt-rotated"
+    assert account["workspace_id"] == "acct-phone-free"
+    assert cpa_calls == [{
+        "email": "bound-phone@example.com",
+        "refresh_token": "rt-rotated",
+        "is_free": True,
+        "account_identifier_type": "phone",
+    }]
 
 
 def test_free_register_loop_keeps_registration_refresh_token_without_retry(tmp_path, monkeypatch):
@@ -1117,6 +1797,188 @@ def test_rt_only_email_only_uses_bound_email_without_phone_identity(tmp_path, mo
     assert captured["account"]["phone_activation_id"] == ""
     account = db.find_latest_registered_account_by_identifier("+447700900123", "phone")
     assert account["refresh_token"] == "rt-email-only"
+
+
+def test_rt_only_skips_when_existing_refresh_token_still_valid(tmp_path, monkeypatch):
+    db = _reset_db(tmp_path, monkeypatch)
+    card_cfg = tmp_path / "card.json"
+    card_cfg.write_text(json.dumps({"proxy": {}}), encoding="utf-8")
+    reg_dir = tmp_path / "CTF-reg"
+    reg_dir.mkdir()
+    (reg_dir / "config.paypal-proxy.json").write_text(
+        json.dumps({"mail": {"provider": "icloud"}}),
+        encoding="utf-8",
+    )
+    db.add_registered_account({
+        "email": "valid-rt@example.com",
+        "password": "phone-pass",
+        "refresh_token": "rt-valid",
+    })
+
+    monkeypatch.setattr(
+        pipeline,
+        "_oai_exchange_refresh_to_access_token",
+        lambda rt, client_id="": {"access_token": "access-valid"} if rt == "rt-valid" else {},
+    )
+    import webui.backend.routes.inventory as inventory_route
+
+    monkeypatch.setattr(
+        inventory_route,
+        "_account_id_for_credentials_export",
+        lambda account, access_token, id_token: "",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_exchange_rt_with_classification",
+        lambda *_args, **_kwargs: pytest.fail("valid refresh_token should not trigger rt-only exchange"),
+    )
+
+    result = pipeline.rt_only_for_email(str(card_cfg), "valid-rt@example.com")
+
+    assert result["status"] == "already_has_rt"
+
+
+def test_rt_only_backfills_chatgpt_account_id_when_existing_refresh_token_is_valid(tmp_path, monkeypatch):
+    db = _reset_db(tmp_path, monkeypatch)
+    card_cfg = tmp_path / "card.json"
+    card_cfg.write_text(json.dumps({"proxy": {}}), encoding="utf-8")
+    reg_dir = tmp_path / "CTF-reg"
+    reg_dir.mkdir()
+    (reg_dir / "config.paypal-proxy.json").write_text(
+        json.dumps({"mail": {"provider": "icloud"}}),
+        encoding="utf-8",
+    )
+    db.add_registered_account({
+        "email": "valid-account-id@example.com",
+        "password": "secret-pass",
+        "refresh_token": "rt-valid",
+    })
+
+    monkeypatch.setattr(
+        pipeline,
+        "_oai_exchange_refresh_to_access_token",
+        lambda rt, client_id="": {"access_token": "access-valid"} if rt == "rt-valid" else {},
+    )
+    import webui.backend.routes.inventory as inventory_route
+
+    def fake_account_id(account, access_token, id_token):
+        assert access_token == "access-valid"
+        db.update_registered_account_workspace_id(account["id"], "acct-existing-rt")
+        return "acct-existing-rt"
+
+    monkeypatch.setattr(inventory_route, "_account_id_for_credentials_export", fake_account_id, raising=False)
+    monkeypatch.setattr(
+        pipeline,
+        "_exchange_rt_with_classification",
+        lambda *_args, **_kwargs: pytest.fail("valid refresh_token should not trigger rt-only exchange"),
+    )
+
+    result = pipeline.rt_only_for_email(str(card_cfg), "valid-account-id@example.com")
+
+    assert result["status"] == "already_has_rt"
+    assert result["chatgpt_account_id"] == "acct-existing-rt"
+    account = db.find_latest_registered_account("valid-account-id@example.com")
+    assert account["workspace_id"] == "acct-existing-rt"
+
+
+def test_rt_only_retries_when_existing_refresh_token_is_stale(tmp_path, monkeypatch):
+    db = _reset_db(tmp_path, monkeypatch)
+    card_cfg = tmp_path / "card.json"
+    card_cfg.write_text(json.dumps({"proxy": {}}), encoding="utf-8")
+    reg_dir = tmp_path / "CTF-reg"
+    reg_dir.mkdir()
+    (reg_dir / "config.paypal-proxy.json").write_text(
+        json.dumps({"mail": {"provider": "icloud"}}),
+        encoding="utf-8",
+    )
+    db.add_registered_account({
+        "email": "stale-rt@example.com",
+        "password": "secret-pass",
+        "refresh_token": "rt-stale",
+    })
+    captured = {}
+
+    def fake_token_exchange(rt, client_id=""):
+        if rt == "rt-stale":
+            raise RuntimeError("invalid_grant")
+        if rt == "rt-fresh":
+            return {"access_token": "access-fresh"}
+        return {}
+
+    monkeypatch.setattr(pipeline, "_oai_exchange_refresh_to_access_token", fake_token_exchange)
+    import webui.backend.routes.inventory as inventory_route
+
+    monkeypatch.setattr(
+        inventory_route,
+        "_account_id_for_credentials_export",
+        lambda account, access_token, id_token: "",
+        raising=False,
+    )
+
+    def fake_exchange(email, password, mail_cfg, proxy_url, *, account=None, oauth_client_id=""):
+        captured["email"] = email
+        captured["password"] = password
+        return "rt-fresh", ""
+
+    monkeypatch.setattr(pipeline, "_exchange_rt_with_classification", fake_exchange)
+
+    result = pipeline.rt_only_for_email(str(card_cfg), "stale-rt@example.com")
+
+    assert result["status"] == "succeeded"
+    assert captured == {
+        "email": "stale-rt@example.com",
+        "password": "secret-pass",
+    }
+    account = db.find_latest_registered_account("stale-rt@example.com")
+    assert account["refresh_token"] == "rt-fresh"
+
+
+def test_rt_only_persists_chatgpt_account_id_after_refresh_token_capture(tmp_path, monkeypatch):
+    db = _reset_db(tmp_path, monkeypatch)
+    card_cfg = tmp_path / "card.json"
+    card_cfg.write_text(json.dumps({"proxy": {}}), encoding="utf-8")
+    reg_dir = tmp_path / "CTF-reg"
+    reg_dir.mkdir()
+    (reg_dir / "config.paypal-proxy.json").write_text(
+        json.dumps({"mail": {"provider": "icloud"}}),
+        encoding="utf-8",
+    )
+    db.add_registered_account({
+        "email": "fresh-account-id@example.com",
+        "password": "secret-pass",
+    })
+
+    monkeypatch.setattr(
+        pipeline,
+        "_exchange_rt_with_classification",
+        lambda *_args, **_kwargs: ("rt-new", ""),
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_oai_exchange_refresh_to_access_token",
+        lambda rt, client_id="": {
+            "access_token": "access-new",
+            "refresh_token": "rt-rotated",
+        } if rt == "rt-new" else {},
+    )
+    import webui.backend.routes.inventory as inventory_route
+
+    def fake_account_id(account, access_token, id_token):
+        assert access_token == "access-new"
+        assert account["refresh_token"] == "rt-rotated"
+        db.update_registered_account_workspace_id(account["id"], "acct-fresh-rt")
+        return "acct-fresh-rt"
+
+    monkeypatch.setattr(inventory_route, "_account_id_for_credentials_export", fake_account_id, raising=False)
+
+    result = pipeline.rt_only_for_email(str(card_cfg), "fresh-account-id@example.com")
+
+    assert result["status"] == "succeeded"
+    assert result["chatgpt_account_id"] == "acct-fresh-rt"
+    account = db.find_latest_registered_account("fresh-account-id@example.com")
+    assert account["refresh_token"] == "rt-rotated"
+    assert account["workspace_id"] == "acct-fresh-rt"
 
 
 def test_access_token_only_login_updates_selected_account(tmp_path, monkeypatch):

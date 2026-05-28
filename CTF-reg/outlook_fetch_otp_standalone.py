@@ -28,7 +28,7 @@ from typing import Any
 # CONFIG: 只改这里
 # ──────────────────────────────────────────────────────────────────────────────
 # 方式 A：直接粘贴一整行，格式：邮箱----密码----clientid----令牌
-OUTLOOK_ACCOUNT_LINE = "KodyTabata747322@outlook.com----buhxe23628----9e5f94bc-e8a4-4e73-b8be-63364c29d753----M.C524_BL2.0.U.-CppyaRS5iLGFZmFd*Mynu4KjaAa0GxBxArQfRHJgxUvxdcbKwD4o5fvHMkVxWe0A9IizS7GeR9r!eq*MXStt4LZuEbtRglRl2T9aPKyZ4qw1XSbF9CB0IXGC2ujRvzuVWOzwtbtBC1va3gButAMyQoxLHnxXjsUeGNLd!0IIJc2*M7ZBg5JIi1jYpQhm8lfh7u2AHUDdBoirvlvkshZgieCxjfrdRcW3yaeqhI4x*iB1lUJZkjW2FiBvT!ohGZvKoX77Xc4gI8vEMnY29wvsu0Uq3n4I9OKj3pbg4wipWfgfuBmMdOTl3CPfG!JM0fdJ9W0o9cRPjObzIm7h!C0uTHc0Ie5Epgv**waxGYLzeRHKcY46UcT423ebRJtDzxd7UdFB58kNVBYNYuP7e6zGkDlzlYuH35dIWt7PEXeRCRhF"
+OUTLOOK_ACCOUNT_LINE = "NavalFissori168@hotmail.com----DWZwjFZ6----9e5f94bc-e8a4-4e73-b8be-63364c29d753----M.C525_BAY.0.U.-CiqIcqxmG4qsN9WlkIL!utaQGjKEgzCnvUEbLn8B4M72kvYsMdQBiiNDjv5HLaON4!zysF3gEBAra0gf!LsfXYsF5Y7AQ**2!oyeqgRU50nTDddhixtRRSxFYIwRculuxP4Sb0iZcuyauNcA21gokdmvSy87SVQolsjcTo4OFx8Xy9VHW3X28TOh6l!SmyJuquiZ0b7V5dZggxNsx7a!TeiMfbb7YdnfQbCvPrl4LcbqHk2bbXj*!X6yfEcajTcl2fjDh22TsSmnCILAVHtErwjreLXbFbIv5!H97B*!8cEybo5MF1Z*ckZhl624JHpCVtSEPOsx!Qq78Jgtwqle*7OOxG7qKV!liGrwP1lePmyZUQAzK2XzXoeB6e7bUp81MoQJzSLXwKX0Bloi6tOdnnOpl6Mv*Hffk1VCx!dLfPTiw51cRBOUPADJPguGOSTn4f35Gui!NHoUFxrr0ANP3aU$"
 
 # 方式 B：如果不想用一整行，就分别填写下面四项。
 OUTLOOK_EMAIL = ""

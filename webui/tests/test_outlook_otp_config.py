@@ -211,6 +211,59 @@ def test_release_marks_openai_deleted_or_deactivated_message_as_failed(tmp_path,
     assert "deleted or deactivated" in state["accounts"][0]["last_error"]
 
 
+def test_release_marks_user_already_exists_as_failed(tmp_path, monkeypatch):
+    monkeypatch.setenv("WEBUI_DATA_DIR", str(tmp_path))
+    get_db().delete_runtime_key(outlook_otp_config.RUNTIME_KEY)
+    outlook_otp_config.save_accounts_text(
+        "person@outlook.com----pass----client-id----refresh-token",
+        enabled=True,
+    )
+    outlook_otp_config.checkout_account()
+
+    outlook_otp_config.release_account(
+        "person@outlook.com",
+        success=False,
+        error=(
+            '创建账户失败: 400 - {"error":{"message":"An account already exists '
+            'for this email address, please login instead.",'
+            '"code":"user_already_exists"}}'
+        ),
+    )
+
+    state = outlook_otp_config.load_state()
+    assert state["accounts"][0]["status"] == "failed"
+    assert "user_already_exists" in state["accounts"][0]["last_error"]
+
+
+def test_sync_from_answers_preserves_failed_outlook_account(tmp_path, monkeypatch):
+    monkeypatch.setenv("WEBUI_DATA_DIR", str(tmp_path))
+    get_db().delete_runtime_key(outlook_otp_config.RUNTIME_KEY)
+    accounts_text = (
+        "taken@outlook.com----pass----client-id----refresh-token\n"
+        "next@outlook.com----pw----client-2----token-2"
+    )
+    outlook_otp_config.save_accounts_text(accounts_text, enabled=True)
+    outlook_otp_config.checkout_account()
+    outlook_otp_config.release_account(
+        "taken@outlook.com",
+        success=False,
+        error='创建账户失败: {"code":"user_already_exists"}',
+    )
+
+    outlook_otp_config.sync_from_answers({
+        "cloudflare_kv": {
+            "otp_source": "outlook",
+            "outlook_accounts_text": accounts_text,
+        },
+    })
+
+    account = outlook_otp_config.checkout_account()
+    state = outlook_otp_config.load_state()
+    assert account["email"] == "next@outlook.com"
+    assert state["accounts"][0]["status"] == "failed"
+    assert "user_already_exists" in state["accounts"][0]["last_error"]
+
+
 def test_release_marks_invalid_refresh_token_as_failed(tmp_path, monkeypatch):
     monkeypatch.setenv("WEBUI_DATA_DIR", str(tmp_path))
     get_db().delete_runtime_key(outlook_otp_config.RUNTIME_KEY)

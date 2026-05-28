@@ -49,7 +49,7 @@
   },
   "captcha": {
     "api_url": "https://YOUR_CAPTCHA_PROVIDER",
-    "client_key": "YOUR_CAPTCHA_API_KEY"
+    "client_key": "CAP-EB54C69D759DD6D8C73E14F07643FAB6BFD7F770B079AEF3C0D9D724D70D2B31"
   },
   "proxy": "socks5://127.0.0.1:18899",
   "session_token": "",
